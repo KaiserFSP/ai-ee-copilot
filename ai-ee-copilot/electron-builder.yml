@@ -1,0 +1,77 @@
+appId: com.ai-ee-copilot.app
+productName: AI电子工程师副驾驶
+copyright: Copyright © 2024
+
+directories:
+  output: release
+  buildResources: resources
+
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - resources/**/*
+  - backend/**/*
+  - "!backend/__pycache__/**"
+  - "!backend/.venv/**"
+  - "!**/*.pyc"
+
+extraResources:
+  - from: backend/
+    to: backend/
+    filter:
+      - "**/*"
+      - "!__pycache__/**"
+      - "!.venv/**"
+
+asar: true
+asarUnpack:
+  - "backend/chroma_db/**"
+  - "node_modules/better-sqlite3/**"
+  - "node_modules/sharp/**"
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: resources/icon.ico
+  artifactName: "${productName}-Setup-${version}.${ext}"
+  signingHashAlgorithms:
+    - sha256
+  publisherName: AI-EE-Copilot
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: AI电子工程师副驾驶
+  installerIcon: resources/icon.ico
+  uninstallerIcon: resources/icon.ico
+  installerHeaderIcon: resources/icon.ico
+  license: LICENSE
+  language: 2052  # Chinese Simplified
+  displayLanguageSelector: false
+  include: scripts/installer.nsh
+
+mac:
+  target:
+    - dmg
+  icon: resources/icon.icns
+  artifactName: "${productName}-${version}.${ext}"
+  category: public.app-category.developer-tools
+
+linux:
+  target:
+    - AppImage
+    - deb
+  icon: resources/
+  category: Development
+
+publish:
+  - provider: generic
+    url: https://releases.ai-ee-copilot.example.com
+    channel: latest
+
+forceCodeSigning: false
