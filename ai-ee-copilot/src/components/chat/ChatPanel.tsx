@@ -12,6 +12,7 @@ export function ChatPanel() {
   const isLoading = useChatStore((s) => s.isLoading)
   const streamingContent = useChatStore((s) => s.streamingContent)
   const streamingAgentType = useChatStore((s) => s.streamingAgentType)
+  const thinkingText = useChatStore((s) => s.thinkingText)
   const error = useChatStore((s) => s.error)
   const setError = useChatStore((s) => s.setError)
   const setMessages = useChatStore((s) => s.setMessages)
@@ -113,8 +114,12 @@ export function ChatPanel() {
           />
         )}
 
-        {isLoading && !streamingContent && (
+        {isLoading && !streamingContent && !thinkingText && (
           <ThinkingIndicator agentType={streamingAgentType} />
+        )}
+
+        {isLoading && thinkingText && (
+          <ThinkingIndicator agentType={streamingAgentType} message={thinkingText} />
         )}
       </div>
 

@@ -665,6 +665,9 @@ class UpdateSettingsRequest(BaseModel):
 async def update_settings(request: UpdateSettingsRequest):
     if request.llm:
         config.llm.update_from_dict(request.llm)
+        # Recreate LLM client so mode/provider changes take effect immediately
+        from core.llm_client import reset_llm_client
+        reset_llm_client()
     if request.embedding:
         for key, value in request.embedding.items():
             if hasattr(config.embedding, key):

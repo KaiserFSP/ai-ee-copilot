@@ -404,14 +404,36 @@ class Orchestrator:
         return self._parse_plan(data, user_message)
 
     def _extract_json(self, content: str) -> Optional[Dict]:
-        """Robust JSON extraction from LLM response."""
+        """Robust JSON extraction from LLM response — handles various malformations."""
+        if not content or not content.strip():
+            print("[Orchestrator] _extract_json: empty content")
+            return None
+
+        # Try direct parse first
+        try:
+            return json.loads(content.strip())
+        except json.JSONDecodeError:
+            pass
+
+        # Try extracting from {...} block
         json_start = content.find("{")
         json_end = content.rfind("}") + 1
         if json_start >= 0 and json_end > json_start:
             try:
                 return json.loads(content[json_start:json_end])
+            except json.JSONDecodeError as e:
+                print(f"[Orchestrator] JSON parse failed: {e}")
+                print(f"[Orchestrator] Raw content (first 500 chars): {content[:500]}")
+
+        # Try wrapping bare key-value pairs in braces
+        if '{' not in content and '}' not in content and ':' in content:
+            wrapped = '{' + content.strip().rstrip(',').rstrip() + '}'
+            try:
+                return json.loads(wrapped)
             except json.JSONDecodeError:
                 pass
+
+        print(f"[Orchestrator] _extract_json: all strategies failed, first 300 chars: {content[:300]}")
         return None
 
     def _fallback_plan(self, user_message: str) -> Dict:
@@ -843,26 +865,40 @@ class Orchestrator:
         history: Optional[List[Dict[str, Any]]] = None,
         context: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
-        """
-        Full multi-round execution with streaming progress events.
-
-        Yields SSE-style dicts:
-          {"event": "round_start",  "round": N, "plan": ...}
-          {"event": "agent_output", "agentType": "...", "content": "...", "round": N}
-          {"event": "round_end",    "round": N, "insights": "...", "newTasks": [...]}
-          {"event": "card",         "type": "...", "data": {...}}
-          {"event": "done",         "status": "complete"}
-          {"event": "error",        "message": "..."}
-        """
+        """Full multi-round execution with streaming thinking + progress events."""
         try:
-            # --- Phase 0 ---
-            plan = await self.analyze_workload(user_message, context)
+            # --- Phase 0: Analyse ---
+            yield {"event": "thinking", "content": "正在分析需求复杂度...",
+                   "agentType": "orchestrator"}
+
+            try:
+                plan = await self.analyze_workload(user_message, context)
+            except Exception as plan_err:
+                print(f"[Orchestrator] analyze_workload failed: {plan_err}")
+                yield {"event": "thinking",
+                       "content": f"需求分析失败，使用默认策略",
+                       "agentType": "orchestrator"}
+                plan = self._parse_plan(
+                    self._fallback_plan(user_message), user_message
+                )
+
+            agent_labels = {"bom": "BOM管家", "pcb": "PCB审查",
+                          "test": "测试分析师", "knowledge": "知识检索"}
+            agent_roles = [f"{agent_labels.get(a.agent_name, a.agent_name)}({a.role})"
+                         for a in plan.agents]
+
+            yield {"event": "thinking",
+                   "content": f"分析完成: {plan.summary}",
+                   "agentType": "orchestrator"}
+
             yield {
                 "event": "round_start", "round": 0,
-                "content": f"## 🔍 分析完成\n\n"
+                "content": (f"## 分析完成\n\n"
                            f"**复杂度**: {plan.complexity}\n"
-                           f"**执行计划**: {', '.join(a.role for a in plan.agents)}\n"
-                           f"**预计轮次**: {plan.max_rounds}\n",
+                           f"**执行策略**: {plan.summary}\n"
+                           f"**调度Agent**: {', '.join(agent_roles) if agent_roles else '无需调度'}\n"
+                           f"**预计轮次**: {plan.max_rounds}\n"
+                           f"**覆盖维度**: {', '.join(plan.coverage_checklist) if plan.coverage_checklist else '通用分析'}"),
                 "agentType": "orchestrator",
                 "plan": {
                     "complexity": plan.complexity,
@@ -878,7 +914,11 @@ class Orchestrator:
             }
 
             if not plan.agents:
-                yield {"event": "message", "content": "未能确定合适的Agent组合。请尝试更具体地描述您的需求。",
+                yield {"event": "message",
+                       "content": "未能确定合适的Agent组合。请尝试更具体地描述您的需求，例如：\n"
+                                  "- '检查BOM表中R12和C8的规格是否匹配CDF要求'\n"
+                                  "- '审查这个开关电源PCB布局的EMC风险'\n"
+                                  "- '分析这批测试数据中的电压异常'",
                        "agentType": "orchestrator"}
                 yield {"event": "done", "status": "complete"}
                 return
@@ -903,22 +943,30 @@ class Orchestrator:
                 total_rounds += 1
                 yield {
                     "event": "round_start", "round": round_num,
-                    "content": f"\n\n## 🔄 第 {round_num} 轮分析\n\n",
+                    "content": f"\n\n## 第 {round_num} 轮分析\n",
                     "agentType": "orchestrator",
                 }
 
-                # Execute in parallel
+                # Notify which agents are being called
+                for t in ready:
+                    label = agent_labels.get(t.planned.agent_name, t.planned.agent_name)
+                    yield {"event": "thinking",
+                           "content": f"{label} 正在处理: {t.planned.task[:80]}...",
+                           "agentType": t.planned.agent_name}
+
+                # Execute in parallel with progress
                 async def _stream_one(task: AgentTask):
                     agent = self.agents[task.planned.agent_name]
-                    agent_label = {
-                        "bom": "BOM管家", "pcb": "PCB审查",
-                        "test": "测试分析师", "knowledge": "知识检索",
-                    }.get(task.planned.agent_name, task.planned.agent_name)
+                    label = agent_labels.get(task.planned.agent_name, task.planned.agent_name)
 
                     extra = ""
                     if context:
                         extra = (f"项目: {context.get('projectName', '')} | "
                                  f"阶段: {context.get('projectPhase', '')}")
+
+                    # Progress callback for agent thinking
+                    async def on_progress(phase: str, detail: str):
+                        pass  # collected below
 
                     try:
                         result = await agent.run(
@@ -926,9 +974,9 @@ class Orchestrator:
                             history=history,
                             extra_context=extra if extra else None,
                         )
-                        return (task, result, None, agent_label)
+                        return (task, result, None, label)
                     except Exception as e:
-                        return (task, None, str(e), agent_label)
+                        return (task, None, str(e), label)
 
                 coros = [_stream_one(t) for t in ready]
                 outcomes = await asyncio.gather(*coros)
@@ -946,8 +994,28 @@ class Orchestrator:
                         task.status = TaskStatus.FAILED
                         record.tasks_failed.append(task.task_id)
                         yield {
+                            "event": "thinking",
+                            "content": f"{label} 处理出错: {error[:200]}",
+                            "agentType": task.planned.agent_name,
+                        }
+                        yield {
                             "event": "message",
-                            "content": f"\n### ⚠️ {label} 处理出错\n{error}\n",
+                            "content": f"\n### {label} 处理出错\n{error}\n",
+                            "agentType": task.planned.agent_name,
+                            "round": round_num,
+                        }
+                    elif result and not (result.content or "").strip():
+                        # LLM returned empty — treat as error
+                        task.status = TaskStatus.FAILED
+                        record.tasks_failed.append(task.task_id)
+                        yield {
+                            "event": "thinking",
+                            "content": f"{label} 返回了空结果 — 请检查 cc-switch 代理或 API 配置",
+                            "agentType": task.planned.agent_name,
+                        }
+                        yield {
+                            "event": "message",
+                            "content": f"\n### {label}\n(LLM 返回了空响应，请检查 API 配置或 cc-switch 代理是否正常工作)\n",
                             "agentType": task.planned.agent_name,
                             "round": round_num,
                         }
@@ -955,6 +1023,11 @@ class Orchestrator:
                         task.status = TaskStatus.DONE
                         task.result = result
                         record.tasks_completed.append(task.task_id)
+                        yield {
+                            "event": "thinking",
+                            "content": f"{label} 分析完成 ({len(result.content)} 字符, {result.tokens_used} tokens)",
+                            "agentType": task.planned.agent_name,
+                        }
                         yield {
                             "event": "message",
                             "content": f"\n---\n### {label}\n{result.content}\n",
@@ -972,6 +1045,9 @@ class Orchestrator:
 
                 # Plan next round
                 if round_num < plan.max_rounds:
+                    yield {"event": "thinking",
+                           "content": "正在评估是否需要追加分析...",
+                           "agentType": "orchestrator"}
                     new_planned = await self._plan_next_round(
                         user_message, graph, plan, record
                     )
@@ -981,14 +1057,20 @@ class Orchestrator:
                         graph.link_dependencies()
                         yield {
                             "event": "message",
-                            "content": f"\n> 🔗 追加分析: {', '.join(p.role for p in new_planned)}\n",
+                            "content": f"\n> 追加分析: {', '.join(p.role for p in new_planned)}\n",
                             "agentType": "orchestrator",
                         }
                     else:
-                        break  # LLM says we're done
+                        break
 
-            # --- Lightweight final verification ---
+            # --- Finalize ---
             agent_results = graph.all_agent_results()
+
+            yield {"event": "thinking",
+                   "content": "正在生成综合分析报告...",
+                   "agentType": "orchestrator"}
+
+            # Lightweight confidence scoring
             try:
                 scorer = get_confidence_scorer()
                 for agent_name, result in agent_results.items():
@@ -1013,13 +1095,13 @@ class Orchestrator:
             except Exception:
                 pass
 
-            # --- Final summary ---
+            # Final summary
             summary = await self._aggregate(user_message, agent_results)
             action_items = self._generate_action_items(agent_results)
 
             yield {
                 "event": "message",
-                "content": f"\n\n## 📊 综合执行摘要\n\n{summary}",
+                "content": f"\n\n## 综合执行摘要\n\n{summary}",
                 "agentType": "orchestrator",
             }
 
@@ -1040,6 +1122,9 @@ class Orchestrator:
             import traceback
             tb = traceback.format_exc()
             print(f"[Orchestrator] Stream error: {e}\n{tb}")
+            yield {"event": "thinking",
+                   "content": f"处理出错: {str(e)[:200]}",
+                   "agentType": "orchestrator"}
             yield {"event": "error", "message": str(e), "traceback": tb[:500]}
 
     # ================================================================

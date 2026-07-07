@@ -16,6 +16,7 @@ export function InputArea() {
   const setLoading = useChatStore((s) => s.setLoading)
   const setStreamingContent = useChatStore((s) => s.setStreamingContent)
   const appendStreamingContent = useChatStore((s) => s.appendStreamingContent)
+  const setThinkingText = useChatStore((s) => s.setThinkingText)
   const setStreamingAgentType = useChatStore((s) => s.setStreamingAgentType)
   const setError = useChatStore((s) => s.setError)
   const pendingFiles = useChatStore((s) => s.pendingFiles)
@@ -75,7 +76,7 @@ export function InputArea() {
 
     if ((!hasText && !hasFiles) || isSending) return
     if (!activeSessionId) {
-      console.warn('No active session')
+      setError('请先在左侧边栏点击「新建会话」')
       return
     }
 
@@ -99,6 +100,7 @@ export function InputArea() {
     setLoading(true)
     setStreamingContent('')
     setStreamingAgentType(null)
+    setThinkingText('')
     setError(null)
 
     try {
@@ -123,12 +125,18 @@ export function InputArea() {
           setLoading(false)
           setStreamingContent('')
           setStreamingAgentType(null)
+          setThinkingText('')
         },
         (error: string) => {
           setError(error)
           setLoading(false)
           setStreamingContent('')
           setStreamingAgentType(null)
+          setThinkingText('')
+        },
+        // Thinking progress callback
+        (thinkingText: string) => {
+          setThinkingText(thinkingText)
         }
       )
     } catch (err: any) {

@@ -3,6 +3,7 @@ import type { AgentType } from '@/types'
 
 interface ThinkingIndicatorProps {
   agentType?: AgentType | null
+  message?: string
 }
 
 const THINKING_MESSAGES: Record<string, string> = {
@@ -14,10 +15,9 @@ const THINKING_MESSAGES: Record<string, string> = {
   default: 'AI正在思考中...',
 }
 
-export function ThinkingIndicator({ agentType }: ThinkingIndicatorProps) {
-  const message = agentType
-    ? THINKING_MESSAGES[agentType] || THINKING_MESSAGES.default
-    : THINKING_MESSAGES.default
+export function ThinkingIndicator({ agentType, message }: ThinkingIndicatorProps) {
+  const displayMessage = message
+    || (agentType ? THINKING_MESSAGES[agentType] || THINKING_MESSAGES.default : THINKING_MESSAGES.default)
 
   return (
     <div className="flex gap-3 animate-fade-in">
@@ -30,7 +30,7 @@ export function ThinkingIndicator({ agentType }: ThinkingIndicatorProps) {
       <div className="max-w-[75%]">
         <div className="rounded-2xl px-4 py-3 bg-card border border-border shadow-sm">
           <div className="flex items-center gap-2">
-            <span className="text-sm text-muted-foreground">{message}</span>
+            <span className="text-sm text-muted-foreground">{displayMessage}</span>
             <div className="flex items-center gap-1">
               <span className="thinking-dot w-1.5 h-1.5 bg-primary rounded-full inline-block" />
               <span className="thinking-dot w-1.5 h-1.5 bg-primary rounded-full inline-block" />
