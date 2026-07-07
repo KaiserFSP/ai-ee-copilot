@@ -5,11 +5,13 @@ from core.llm_client import (
     get_llm_client, create_llm_client,
     ToolDef, ToolCall, ToolResult, LLMResponse,
     BaseLLMClient, AnthropicClient, OpenAIClient,
+    LLMCircuitBreakerOpen,
 )
 from core.tool_registry import ToolRegistry, tool_registry  # Kept for backward compat
 from core.mcp_client import (
     BaseMCPClient, DirectMCPClient, HTTPMCPClient,
     MCPToolDef, MCPCallResult, create_mcp_client,
+    MCPConnectionError, MCPTimeoutError, MCPToolError,
 )
 from core.error_handler import (
     AppError, ErrorSeverity, RetryConfig, retry, with_retry,
@@ -28,6 +30,7 @@ __all__ = [
     "get_llm_client", "create_llm_client",
     "ToolDef", "ToolCall", "ToolResult", "LLMResponse",
     "BaseLLMClient", "AnthropicClient", "OpenAIClient",
+    "LLMCircuitBreakerOpen",
     # Tools
     "ToolRegistry", "tool_registry",
     # Errors
@@ -43,4 +46,5 @@ __all__ = [
     # MCP Client
     "BaseMCPClient", "DirectMCPClient", "HTTPMCPClient",
     "MCPToolDef", "MCPCallResult", "create_mcp_client",
+    "MCPConnectionError", "MCPTimeoutError", "MCPToolError",
 ]

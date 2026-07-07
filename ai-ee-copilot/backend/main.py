@@ -95,11 +95,30 @@ async def health_check():
     except Exception:
         llm_info = {"error": "LLM client not initialized"}
 
+    # Check circuit breaker status
+    breaker_status = {}
+    try:
+        from core.error_handler import _circuit_breakers
+        for name, cb in _circuit_breakers.items():
+            breaker_status[name] = cb.status
+    except Exception:
+        breaker_status = {"error": "unavailable"}
+
+    # Check knowledge base health
+    kb_healthy = False
+    try:
+        from knowledge.chroma_store import get_chroma_store
+        kb_healthy = get_chroma_store().is_healthy
+    except Exception:
+        pass
+
     return {
         "status": "ok",
         "timestamp": datetime.now().isoformat(),
         "llm": llm_info,
         "mcp_tools": len(app.state.mcp_server.list_tools()) if hasattr(app.state, 'mcp_server') else 0,
+        "circuit_breakers": breaker_status,
+        "knowledge_base": "healthy" if kb_healthy else "degraded",
     }
 
 
@@ -167,6 +186,16 @@ async def chat_send(request: ChatRequest):
                     k: v for k, v in sse_event.items() if k != "event"
                 })
 
+        except asyncio.CancelledError:
+            # Client disconnected — normal, just stop
+            yield format_sse("error", {"message": "客户端断开连接"})
+        except Exception as e:
+            import traceback
+            tb = traceback.format_exc()
+            print(f"[Chat] ERROR: {e}\n{tb}")
+            yield format_sse("error", {"message": str(e), "traceback": tb[:500]})
+
+        finally:
             # Save assistant message to DB after streaming completes
             if full_response.strip():
                 db2 = get_db()
@@ -193,12 +222,6 @@ async def chat_send(request: ChatRequest):
                     print(f"[Chat] Failed to save assistant message: {e}")
                 finally:
                     db2.close()
-
-        except Exception as e:
-            import traceback
-            tb = traceback.format_exc()
-            print(f"[Chat] ERROR: {e}\n{tb}")
-            yield format_sse("error", {"message": str(e), "traceback": tb[:500]})
 
     return StreamingResponse(
         event_stream(),
@@ -636,6 +659,46 @@ async def mcp_stats():
     return mcp.get_stats()
 
 
+# ---- Circuit Breaker & Resilience Endpoints ----
+
+@app.get("/api/resilience/status")
+async def get_resilience_status():
+    """Get circuit breaker and resilience status."""
+    from core.error_handler import _circuit_breakers
+    from config import resilience as res_cfg
+    from knowledge.chroma_store import get_chroma_store
+
+    breakers = {}
+    for name, cb in _circuit_breakers.items():
+        breakers[name] = {
+            "status": cb.status,
+            "failure_count": cb._failure_count,
+            "is_open": cb._is_open,
+        }
+
+    return {
+        "circuit_breakers": breakers,
+        "config": {
+            "mcp_call_timeout": res_cfg.mcp_call_timeout,
+            "mcp_retry_max": res_cfg.mcp_retry_max,
+            "llm_request_timeout": res_cfg.llm_request_timeout,
+            "llm_retry_max": res_cfg.llm_retry_max,
+            "llm_circuit_breaker_threshold": res_cfg.llm_circuit_breaker_threshold,
+            "agent_execution_timeout": res_cfg.agent_execution_timeout,
+        },
+        "knowledge_base_healthy": get_chroma_store().is_healthy,
+    }
+
+
+@app.post("/api/resilience/reset")
+async def reset_circuit_breakers():
+    """Reset all circuit breakers to closed state."""
+    from core.error_handler import _circuit_breakers
+    for cb in _circuit_breakers.values():
+        cb.record_success()
+    return {"status": "ok", "message": "所有熔断器已重置"}
+
+
 # ---- Settings Endpoints ----
 @app.get("/api/settings")
 async def get_settings():
@@ -665,9 +728,6 @@ class UpdateSettingsRequest(BaseModel):
 async def update_settings(request: UpdateSettingsRequest):
     if request.llm:
         config.llm.update_from_dict(request.llm)
-        # Recreate LLM client so mode/provider changes take effect immediately
-        from core.llm_client import reset_llm_client
-        reset_llm_client()
     if request.embedding:
         for key, value in request.embedding.items():
             if hasattr(config.embedding, key):

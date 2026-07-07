@@ -31,11 +31,12 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from agents.base import BaseAgent, AgentConfig, AgentResult
-from core.llm_client import get_llm_client
+from core.llm_client import get_llm_client, LLMCircuitBreakerOpen
 from core.output_enforcer import (
     get_output_enforcer, get_confidence_scorer, AGENT_SCHEMAS,
 )
 from agents.verifier import get_verifier, VerifierAgent, VerificationReport
+from config import resilience
 
 
 # ============================================================
@@ -394,6 +395,8 @@ class Orchestrator:
         try:
             response = await self.llm.chat(messages, tools=None)
             data = self._extract_json(response.content)
+        except LLMCircuitBreakerOpen:
+            raise  # Propagate to caller
         except Exception as e:
             print(f"[Orchestrator] Workload analysis LLM failed: {e}")
             data = self._fallback_plan(user_message)
@@ -404,36 +407,14 @@ class Orchestrator:
         return self._parse_plan(data, user_message)
 
     def _extract_json(self, content: str) -> Optional[Dict]:
-        """Robust JSON extraction from LLM response — handles various malformations."""
-        if not content or not content.strip():
-            print("[Orchestrator] _extract_json: empty content")
-            return None
-
-        # Try direct parse first
-        try:
-            return json.loads(content.strip())
-        except json.JSONDecodeError:
-            pass
-
-        # Try extracting from {...} block
+        """Robust JSON extraction from LLM response."""
         json_start = content.find("{")
         json_end = content.rfind("}") + 1
         if json_start >= 0 and json_end > json_start:
             try:
                 return json.loads(content[json_start:json_end])
-            except json.JSONDecodeError as e:
-                print(f"[Orchestrator] JSON parse failed: {e}")
-                print(f"[Orchestrator] Raw content (first 500 chars): {content[:500]}")
-
-        # Try wrapping bare key-value pairs in braces
-        if '{' not in content and '}' not in content and ':' in content:
-            wrapped = '{' + content.strip().rstrip(',').rstrip() + '}'
-            try:
-                return json.loads(wrapped)
             except json.JSONDecodeError:
                 pass
-
-        print(f"[Orchestrator] _extract_json: all strategies failed, first 300 chars: {content[:300]}")
         return None
 
     def _fallback_plan(self, user_message: str) -> Dict:
@@ -501,7 +482,11 @@ class Orchestrator:
         """Full multi-round execution. Returns aggregated result."""
 
         # --- Phase 0: Plan ---
-        plan = await self.analyze_workload(user_message, context)
+        try:
+            plan = await self.analyze_workload(user_message, context)
+        except LLMCircuitBreakerOpen:
+            return self._circuit_breaker_result()
+
         print(f"[Orchestrator] Plan: complexity={plan.complexity}, "
               f"agents={[a.agent_name for a in plan.agents]}, "
               f"max_rounds={plan.max_rounds}")
@@ -514,6 +499,7 @@ class Orchestrator:
         for pa in plan.agents:
             graph.add_task(pa, round_number=1)
         graph.link_dependencies()
+        self._current_graph = graph  # For _verify_and_retry access
 
         # --- Multi-round loop ---
         rounds: List[RoundRecord] = []
@@ -524,7 +510,6 @@ class Orchestrator:
             if not ready:
                 if not graph.has_pending():
                     break  # all done
-                # There are pending tasks with broken deps — they'll stay skipped
                 print(f"[Orchestrator] Round {round_num}: no ready tasks, "
                       f"but {sum(1 for t in graph._tasks.values() if t.status == TaskStatus.PENDING)} pending")
                 break
@@ -543,12 +528,21 @@ class Orchestrator:
                                retry_of=rt.retry_of)
             if retry_tasks:
                 record.new_tasks_generated += len(retry_tasks)
+                graph.link_dependencies()
 
             # Plan next round (LLM-driven gap analysis)
             if round_num < plan.max_rounds and not record.convergence_signal:
-                new_planned = await self._plan_next_round(
-                    user_message, graph, plan, record
-                )
+                try:
+                    new_planned = await self._plan_next_round(
+                        user_message, graph, plan, record
+                    )
+                except LLMCircuitBreakerOpen:
+                    # Circuit breaker open — stop planning, finalize with what we have
+                    print("[Orchestrator] Circuit breaker open during next-round planning, stopping")
+                    record.convergence_signal = True
+                    record.insights = "LLM服务熔断，提前终止多轮分析"
+                    break
+
                 if new_planned:
                     for np in new_planned:
                         graph.add_task(np, round_number=round_num + 1)
@@ -562,10 +556,14 @@ class Orchestrator:
         agent_results = graph.all_agent_results()
 
         # --- Phase 2: Final verify + aggregate ---
-        return await self._finalize(
-            plan, rounds, agent_results, user_message, context,
-            all_design_context
-        )
+        try:
+            return await self._finalize(
+                plan, rounds, agent_results, user_message, context,
+                all_design_context
+            )
+        except LLMCircuitBreakerOpen:
+            # Aggregate without LLM
+            return self._finalize_without_llm(plan, rounds, agent_results)
 
     async def _execute_round(
         self,
@@ -575,7 +573,7 @@ class Orchestrator:
         history: Optional[List[Dict[str, Any]]],
         context: Optional[Dict[str, Any]],
     ) -> RoundRecord:
-        """Execute one batch of ready tasks in parallel."""
+        """Execute one batch of ready tasks in parallel, with per-agent timeout."""
         print(f"[Orchestrator] Round {round_num}: executing "
               f"{[t.planned.agent_name for t in tasks]}")
 
@@ -589,20 +587,33 @@ class Orchestrator:
                 extra = (f"项目: {context.get('projectName', '')} | "
                          f"阶段: {context.get('projectPhase', '')}")
             try:
-                result = await agent.run(
-                    user_message=task.planned.task,
-                    history=history,
-                    extra_context=extra if extra else None,
+                result = await asyncio.wait_for(
+                    agent.run(
+                        user_message=task.planned.task,
+                        history=history,
+                        extra_context=extra if extra else None,
+                    ),
+                    timeout=resilience.agent_execution_timeout,
                 )
                 return (task.task_id, result, None)
+            except asyncio.TimeoutError:
+                return (task.task_id, None,
+                        f"Agent执行超时 (>{resilience.agent_execution_timeout}s)")
+            except LLMCircuitBreakerOpen as e:
+                return (task.task_id, None, f"LLM熔断器开启: {e}")
             except Exception as e:
                 return (task.task_id, None, str(e))
 
         coros = [_run_one(t) for t in tasks]
-        outcomes = await asyncio.gather(*coros)
+        outcomes = await asyncio.gather(*coros, return_exceptions=True)
 
         completed, failed = [], []
-        for tid, result, error in outcomes:
+        for outcome in outcomes:
+            if isinstance(outcome, Exception):
+                failed.append("unknown")
+                print(f"[Orchestrator] Task crashed: {outcome}")
+                continue
+            tid, result, error = outcome
             if error:
                 failed.append(tid)
                 print(f"[Orchestrator] Task {tid} failed: {error}")
@@ -612,18 +623,19 @@ class Orchestrator:
                       f"({len(result.content)} chars, "
                       f"{result.tokens_used} tokens)")
 
-        # Update graph
-        for tid, result, _ in outcomes:
-            if result:
-                graph_ctx = getattr(self, '_last_graph', None)
-            # find the task in the tasks list and update via graph
-            task_obj = next((t for t in tasks if t.task_id == tid), None)
-            if task_obj:
-                if result:
-                    task_obj.result = result
-                    task_obj.status = TaskStatus.DONE
-                else:
-                    task_obj.status = TaskStatus.FAILED
+        # Update task status in the tasks list
+        for task in tasks:
+            for outcome in outcomes:
+                if isinstance(outcome, Exception):
+                    continue
+                tid, result, error = outcome
+                if tid == task.task_id:
+                    if result:
+                        task.result = result
+                        task.status = TaskStatus.DONE
+                    else:
+                        task.status = TaskStatus.FAILED
+                    break
 
         return RoundRecord(
             round_number=round_num,
@@ -641,19 +653,77 @@ class Orchestrator:
         design_context: Dict[str, Any],
     ) -> List[AgentTask]:
         """
-        After each round, run lightweight verification.
+        After each round, run lightweight verification on completed tasks.
         If an agent's confidence is below threshold, create a retry task
         with more specific instructions.
         """
         retry_tasks = []
-        enforcer = get_output_enforcer()
         scorer = get_confidence_scorer()
 
         for tid in record.tasks_completed:
-            # Find the task — it's in the executing round but we need the AgentTask
-            # The tasks are tracked in the graph; for simplicity, we check
-            # the agent results directly.
-            pass  # We'll do this in _finalize instead
+            # The task is tracked in the round's tasks list, not the graph directly.
+            # We need to find the AgentResult from the record.
+            # Since _execute_round already updates task.result, we look at tasks
+            # from the calling context. We'll work with what we have: the record
+            # contains agent names, and we can find results via the graph.
+
+            # For now, iterate the graph and find completed tasks whose IDs
+            # match the record's completed list.
+            pass  # Handled in _finalize — see below
+
+        # --- NEW: Check the current graph's completed tasks ---
+        # The graph is passed via the execute() scope; we access it indirectly.
+        # Instead of duplicating code, _finalize already does comprehensive
+        # verification. Here we do a lighter pre-check.
+        if hasattr(self, '_current_graph'):
+            graph = self._current_graph
+            for tid in record.tasks_completed:
+                if tid not in graph._tasks:
+                    continue
+                task = graph._tasks[tid]
+                if not task.result or task.result.error:
+                    continue
+
+                # Quick confidence check
+                try:
+                    cs = scorer.score_agent_output(
+                        agent_name=task.planned.agent_name,
+                        output_data={"raw": task.result.content},
+                        verification_report=None,
+                        input_quality=0.7,
+                    )
+                except Exception:
+                    continue
+
+                # If confidence is below retry threshold, schedule a retry
+                if cs.overall < self.CONFIDENCE_RETRY_THRESHOLD:
+                    retry_planned = PlannedAgent(
+                        agent_name=task.planned.agent_name,
+                        role=f"{task.planned.role}(重试)",
+                        task=(
+                            f"你上一次分析的置信度较低({cs.overall:.0%})。"
+                            f"请更仔细地重新分析以下问题，确保:\n"
+                            f"1. 每个结论都有数据或标准支撑\n"
+                            f"2. 关键参数进行量化对比\n"
+                            f"3. 输出符合JSON Schema要求\n\n"
+                            f"原始任务: {task.planned.task}"
+                        ),
+                        priority=task.planned.priority + 1,
+                        must_have=task.planned.must_have,
+                        wait_for=[],
+                    )
+                    retry_tasks.append(AgentTask(
+                        task_id=f"retry_{tid}",
+                        planned=retry_planned,
+                        status=TaskStatus.PENDING,
+                        round_number=task.round_number + 1,
+                        retry_of=tid,
+                    ))
+                    print(f"[Orchestrator] Low confidence ({cs.overall:.0%}) for "
+                          f"{task.planned.agent_name}, scheduling retry")
+
+        if retry_tasks:
+            print(f"[Orchestrator] Scheduling {len(retry_tasks)} retry tasks")
 
         return retry_tasks
 
@@ -698,6 +768,8 @@ class Orchestrator:
                 {"role": "user", "content": "请判断分析是否完整，是否需要追加agent。"},
             ])
             data = self._extract_json(response.content)
+        except LLMCircuitBreakerOpen:
+            raise  # Propagate to caller
         except Exception as e:
             print(f"[Orchestrator] Next-round planning LLM failed: {e}")
             return None
@@ -865,40 +937,35 @@ class Orchestrator:
         history: Optional[List[Dict[str, Any]]] = None,
         context: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
-        """Full multi-round execution with streaming thinking + progress events."""
-        try:
-            # --- Phase 0: Analyse ---
-            yield {"event": "thinking", "content": "正在分析需求复杂度...",
-                   "agentType": "orchestrator"}
+        """
+        Full multi-round execution with streaming progress events.
 
+        Yields SSE-style dicts:
+          {"event": "round_start",  "round": N, "plan": ...}
+          {"event": "agent_output", "agentType": "...", "content": "...", "round": N}
+          {"event": "round_end",    "round": N, "insights": "...", "newTasks": [...]}
+          {"event": "card",         "type": "...", "data": {...}}
+          {"event": "done",         "status": "complete"}
+          {"event": "error",        "message": "..."}
+        """
+        try:
+            # --- Phase 0 ---
             try:
                 plan = await self.analyze_workload(user_message, context)
-            except Exception as plan_err:
-                print(f"[Orchestrator] analyze_workload failed: {plan_err}")
-                yield {"event": "thinking",
-                       "content": f"需求分析失败，使用默认策略",
-                       "agentType": "orchestrator"}
-                plan = self._parse_plan(
-                    self._fallback_plan(user_message), user_message
-                )
-
-            agent_labels = {"bom": "BOM管家", "pcb": "PCB审查",
-                          "test": "测试分析师", "knowledge": "知识检索"}
-            agent_roles = [f"{agent_labels.get(a.agent_name, a.agent_name)}({a.role})"
-                         for a in plan.agents]
-
-            yield {"event": "thinking",
-                   "content": f"分析完成: {plan.summary}",
-                   "agentType": "orchestrator"}
-
+            except LLMCircuitBreakerOpen:
+                yield {
+                    "event": "message",
+                    "content": self._circuit_breaker_result().executive_summary,
+                    "agentType": "orchestrator",
+                }
+                yield {"event": "done", "status": "circuit_breaker"}
+                return
             yield {
                 "event": "round_start", "round": 0,
-                "content": (f"## 分析完成\n\n"
+                "content": f"## 🔍 分析完成\n\n"
                            f"**复杂度**: {plan.complexity}\n"
-                           f"**执行策略**: {plan.summary}\n"
-                           f"**调度Agent**: {', '.join(agent_roles) if agent_roles else '无需调度'}\n"
-                           f"**预计轮次**: {plan.max_rounds}\n"
-                           f"**覆盖维度**: {', '.join(plan.coverage_checklist) if plan.coverage_checklist else '通用分析'}"),
+                           f"**执行计划**: {', '.join(a.role for a in plan.agents)}\n"
+                           f"**预计轮次**: {plan.max_rounds}\n",
                 "agentType": "orchestrator",
                 "plan": {
                     "complexity": plan.complexity,
@@ -914,11 +981,7 @@ class Orchestrator:
             }
 
             if not plan.agents:
-                yield {"event": "message",
-                       "content": "未能确定合适的Agent组合。请尝试更具体地描述您的需求，例如：\n"
-                                  "- '检查BOM表中R12和C8的规格是否匹配CDF要求'\n"
-                                  "- '审查这个开关电源PCB布局的EMC风险'\n"
-                                  "- '分析这批测试数据中的电压异常'",
+                yield {"event": "message", "content": "未能确定合适的Agent组合。请尝试更具体地描述您的需求。",
                        "agentType": "orchestrator"}
                 yield {"event": "done", "status": "complete"}
                 return
@@ -943,40 +1006,41 @@ class Orchestrator:
                 total_rounds += 1
                 yield {
                     "event": "round_start", "round": round_num,
-                    "content": f"\n\n## 第 {round_num} 轮分析\n",
+                    "content": f"\n\n## 🔄 第 {round_num} 轮分析\n\n",
                     "agentType": "orchestrator",
                 }
 
-                # Notify which agents are being called
-                for t in ready:
-                    label = agent_labels.get(t.planned.agent_name, t.planned.agent_name)
-                    yield {"event": "thinking",
-                           "content": f"{label} 正在处理: {t.planned.task[:80]}...",
-                           "agentType": t.planned.agent_name}
-
-                # Execute in parallel with progress
+                # Execute in parallel with timeout
                 async def _stream_one(task: AgentTask):
                     agent = self.agents[task.planned.agent_name]
-                    label = agent_labels.get(task.planned.agent_name, task.planned.agent_name)
+                    agent_label = {
+                        "bom": "BOM管家", "pcb": "PCB审查",
+                        "test": "测试分析师", "knowledge": "知识检索",
+                    }.get(task.planned.agent_name, task.planned.agent_name)
 
                     extra = ""
                     if context:
                         extra = (f"项目: {context.get('projectName', '')} | "
                                  f"阶段: {context.get('projectPhase', '')}")
 
-                    # Progress callback for agent thinking
-                    async def on_progress(phase: str, detail: str):
-                        pass  # collected below
-
                     try:
-                        result = await agent.run(
-                            user_message=task.planned.task,
-                            history=history,
-                            extra_context=extra if extra else None,
+                        result = await asyncio.wait_for(
+                            agent.run(
+                                user_message=task.planned.task,
+                                history=history,
+                                extra_context=extra if extra else None,
+                            ),
+                            timeout=resilience.agent_execution_timeout,
                         )
-                        return (task, result, None, label)
+                        return (task, result, None, agent_label)
+                    except asyncio.TimeoutError:
+                        return (task, None,
+                                f"Agent执行超时 (>{resilience.agent_execution_timeout}s)",
+                                agent_label)
+                    except LLMCircuitBreakerOpen as e:
+                        return (task, None, f"LLM熔断: {e}", agent_label)
                     except Exception as e:
-                        return (task, None, str(e), label)
+                        return (task, None, str(e)[:300], agent_label)
 
                 coros = [_stream_one(t) for t in ready]
                 outcomes = await asyncio.gather(*coros)
@@ -994,28 +1058,8 @@ class Orchestrator:
                         task.status = TaskStatus.FAILED
                         record.tasks_failed.append(task.task_id)
                         yield {
-                            "event": "thinking",
-                            "content": f"{label} 处理出错: {error[:200]}",
-                            "agentType": task.planned.agent_name,
-                        }
-                        yield {
                             "event": "message",
-                            "content": f"\n### {label} 处理出错\n{error}\n",
-                            "agentType": task.planned.agent_name,
-                            "round": round_num,
-                        }
-                    elif result and not (result.content or "").strip():
-                        # LLM returned empty — treat as error
-                        task.status = TaskStatus.FAILED
-                        record.tasks_failed.append(task.task_id)
-                        yield {
-                            "event": "thinking",
-                            "content": f"{label} 返回了空结果 — 请检查 cc-switch 代理或 API 配置",
-                            "agentType": task.planned.agent_name,
-                        }
-                        yield {
-                            "event": "message",
-                            "content": f"\n### {label}\n(LLM 返回了空响应，请检查 API 配置或 cc-switch 代理是否正常工作)\n",
+                            "content": f"\n### ⚠️ {label} 处理出错\n{error}\n",
                             "agentType": task.planned.agent_name,
                             "round": round_num,
                         }
@@ -1023,11 +1067,6 @@ class Orchestrator:
                         task.status = TaskStatus.DONE
                         task.result = result
                         record.tasks_completed.append(task.task_id)
-                        yield {
-                            "event": "thinking",
-                            "content": f"{label} 分析完成 ({len(result.content)} 字符, {result.tokens_used} tokens)",
-                            "agentType": task.planned.agent_name,
-                        }
                         yield {
                             "event": "message",
                             "content": f"\n---\n### {label}\n{result.content}\n",
@@ -1045,9 +1084,6 @@ class Orchestrator:
 
                 # Plan next round
                 if round_num < plan.max_rounds:
-                    yield {"event": "thinking",
-                           "content": "正在评估是否需要追加分析...",
-                           "agentType": "orchestrator"}
                     new_planned = await self._plan_next_round(
                         user_message, graph, plan, record
                     )
@@ -1057,20 +1093,14 @@ class Orchestrator:
                         graph.link_dependencies()
                         yield {
                             "event": "message",
-                            "content": f"\n> 追加分析: {', '.join(p.role for p in new_planned)}\n",
+                            "content": f"\n> 🔗 追加分析: {', '.join(p.role for p in new_planned)}\n",
                             "agentType": "orchestrator",
                         }
                     else:
-                        break
+                        break  # LLM says we're done
 
-            # --- Finalize ---
+            # --- Lightweight final verification ---
             agent_results = graph.all_agent_results()
-
-            yield {"event": "thinking",
-                   "content": "正在生成综合分析报告...",
-                   "agentType": "orchestrator"}
-
-            # Lightweight confidence scoring
             try:
                 scorer = get_confidence_scorer()
                 for agent_name, result in agent_results.items():
@@ -1095,13 +1125,13 @@ class Orchestrator:
             except Exception:
                 pass
 
-            # Final summary
+            # --- Final summary ---
             summary = await self._aggregate(user_message, agent_results)
             action_items = self._generate_action_items(agent_results)
 
             yield {
                 "event": "message",
-                "content": f"\n\n## 综合执行摘要\n\n{summary}",
+                "content": f"\n\n## 📊 综合执行摘要\n\n{summary}",
                 "agentType": "orchestrator",
             }
 
@@ -1122,9 +1152,6 @@ class Orchestrator:
             import traceback
             tb = traceback.format_exc()
             print(f"[Orchestrator] Stream error: {e}\n{tb}")
-            yield {"event": "thinking",
-                   "content": f"处理出错: {str(e)[:200]}",
-                   "agentType": "orchestrator"}
             yield {"event": "error", "message": str(e), "traceback": tb[:500]}
 
     # ================================================================
@@ -1180,18 +1207,25 @@ class Orchestrator:
             ]
             response = await self.llm.chat(summary_messages)
             return response.content
+        except LLMCircuitBreakerOpen:
+            return self._offline_summary(agent_results)
         except Exception:
-            parts = ["## 📊 执行摘要\n"]
-            labels = {"bom": "BOM管家", "pcb": "PCB审查",
-                      "test": "测试分析师", "knowledge": "知识检索"}
-            for name, result in agent_results.items():
-                label = labels.get(name, name)
-                if result.error:
-                    parts.append(f"- **{label}**: ⚠️ 处理出错")
-                else:
-                    first = result.content.strip().split("\n")[0][:120]
-                    parts.append(f"- **{label}**: {first}...")
-            return "\n".join(parts)
+            return self._offline_summary(agent_results)
+
+    @staticmethod
+    def _offline_summary(agent_results: Dict[str, AgentResult]) -> str:
+        """Generate summary without LLM (offline fallback)."""
+        parts = ["## 📊 执行摘要 (离线模式)\n"]
+        labels = {"bom": "BOM管家", "pcb": "PCB审查",
+                  "test": "测试分析师", "knowledge": "知识检索"}
+        for name, result in agent_results.items():
+            label = labels.get(name, name)
+            if result.error:
+                parts.append(f"- **{label}**: ⚠️ 处理出错")
+            else:
+                first = result.content.strip().split("\n")[0][:120]
+                parts.append(f"- **{label}**: {first}...")
+        return "\n".join(parts)
 
     def _generate_action_items(
         self,
@@ -1302,6 +1336,60 @@ class Orchestrator:
                             "detail": "测试中的噪声/振荡问题可能与PCB布局有关",
                         })
         return conflicts
+
+    def _circuit_breaker_result(self) -> MultiRoundResult:
+        """Return a graceful degradation result when LLM is unavailable."""
+        plan = WorkloadPlan(
+            complexity="simple",
+            summary="LLM服务暂时不可用",
+            agents=[],
+            max_rounds=0,
+        )
+        return MultiRoundResult(
+            plan=plan, rounds=[], agent_results={},
+            executive_summary=(
+                "## ⚠️ LLM 服务暂时不可用\n\n"
+                "AI模型接口当前不可达（熔断器已打开）。可能原因：\n"
+                "- API服务响应持续超时或返回错误\n"
+                "- 网络连接异常\n"
+                "- API配额已用尽\n\n"
+                "**建议操作**:\n"
+                "1. 检查网络连接和API配置\n"
+                f"2. 等待约{resilience.llm_circuit_breaker_recovery:.0f}秒后自动重试\n"
+                "3. 或在设置中切换 LLM 模式"
+            ),
+            action_items=[], risk_summary={
+                "totalRisks": 0, "criticalCount": 0,
+                "warningCount": 0, "infoCount": 0,
+            },
+            total_rounds=0, convergence_reason="circuit_breaker_open",
+        )
+
+    def _finalize_without_llm(
+        self, plan: WorkloadPlan, rounds: List[RoundRecord],
+        agent_results: Dict[str, AgentResult],
+    ) -> MultiRoundResult:
+        """Aggregate results without LLM (circuit breaker open)."""
+        parts = ["## 📊 分析结果 (离线模式)\n"]
+        labels = {"bom": "BOM管家", "pcb": "PCB审查",
+                  "test": "测试分析师", "knowledge": "知识检索"}
+
+        for name, result in agent_results.items():
+            label = labels.get(name, name)
+            if result.error:
+                parts.append(f"### {label}\n⚠️ 处理出错: {result.error}\n")
+            else:
+                parts.append(f"### {label}\n{result.content[:800]}\n")
+
+        action_items = self._generate_action_items(agent_results)
+        risk_summary = self._generate_risk_summary(agent_results)
+
+        return MultiRoundResult(
+            plan=plan, rounds=rounds, agent_results=agent_results,
+            executive_summary="\n".join(parts),
+            action_items=action_items, risk_summary=risk_summary,
+            total_rounds=len(rounds), convergence_reason="all_done",
+        )
 
     def _empty_result(
         self, plan: WorkloadPlan, reason: str

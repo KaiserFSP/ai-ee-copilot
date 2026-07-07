@@ -37,7 +37,8 @@ class SearchResult:
 
 
 class ChromaStore:
-    """Manages ChromaDB collections for knowledge base."""
+    """Manages ChromaDB collections for knowledge base.
+    All operations are wrapped to degrade gracefully on failure."""
 
     COLLECTIONS = {
         "cases": "历史案例",
@@ -47,29 +48,54 @@ class ChromaStore:
     }
 
     def __init__(self):
-        self.client = chromadb.PersistentClient(
-            path=str(config.chroma_dir),
-            settings=ChromaSettings(
-                anonymized_telemetry=False,
-            ),
-        )
-        self._ensure_collections()
+        self._healthy = False
+        self._init_error: Optional[str] = None
+        try:
+            self.client = chromadb.PersistentClient(
+                path=str(config.chroma_dir),
+                settings=ChromaSettings(
+                    anonymized_telemetry=False,
+                ),
+            )
+            self._ensure_collections()
+            self._healthy = True
+        except Exception as e:
+            self._init_error = str(e)
+            self.client = None
+            print(f"[ChromaStore] WARNING: Failed to initialize: {e}. "
+                  "Knowledge base search will be unavailable.")
+
+    @property
+    def is_healthy(self) -> bool:
+        return self._healthy and self.client is not None
 
     def _ensure_collections(self):
         """Create collections if they don't exist."""
-        existing = self.client.list_collections()
-        existing_names = [c.name for c in existing]
+        if not self.is_healthy:
+            return
+        try:
+            existing = self.client.list_collections()
+            existing_names = [c.name for c in existing]
 
-        for name in self.COLLECTIONS:
-            if name not in existing_names:
-                self.client.create_collection(
-                    name=name,
-                    metadata={"description": self.COLLECTIONS[name]},
-                )
+            for name in self.COLLECTIONS:
+                if name not in existing_names:
+                    self.client.create_collection(
+                        name=name,
+                        metadata={"description": self.COLLECTIONS[name]},
+                    )
+        except Exception as e:
+            print(f"[ChromaStore] Collection init error: {e}")
+            self._healthy = False
 
     def get_collection(self, name: str):
-        """Get a collection by name."""
-        return self.client.get_collection(name)
+        """Get a collection by name. Returns None if unhealthy."""
+        if not self.is_healthy:
+            return None
+        try:
+            return self.client.get_collection(name)
+        except Exception as e:
+            print(f"[ChromaStore] get_collection '{name}' error: {e}")
+            return None
 
     def add_documents(
         self,
@@ -79,18 +105,27 @@ class ChromaStore:
         ids: Optional[List[str]] = None,
         embeddings: Optional[List[List[float]]] = None,
     ) -> List[str]:
-        """Add documents to a collection. Returns list of IDs."""
+        """Add documents to a collection. Returns list of IDs or empty on failure."""
+        if not self.is_healthy:
+            print(f"[ChromaStore] Cannot add documents: store is unhealthy ({self._init_error})")
+            return ids or [str(uuid.uuid4()) for _ in documents]
+
         collection = self.get_collection(collection_name)
+        if collection is None:
+            return ids or [str(uuid.uuid4()) for _ in documents]
 
         if ids is None:
             ids = [str(uuid.uuid4()) for _ in documents]
 
-        collection.add(
-            documents=documents,
-            metadatas=metadatas,
-            ids=ids,
-            embeddings=embeddings,
-        )
+        try:
+            collection.add(
+                documents=documents,
+                metadatas=metadatas,
+                ids=ids,
+                embeddings=embeddings,
+            )
+        except Exception as e:
+            print(f"[ChromaStore] add_documents error: {e}")
 
         return ids
 
@@ -101,7 +136,14 @@ class ChromaStore:
         top_k: int = 5,
         where: Optional[Dict[str, Any]] = None,
     ) -> List[SearchResult]:
-        """Semantic search across collections."""
+        """Semantic search across collections. Returns empty list on failure."""
+        if not self.is_healthy:
+            print(f"[ChromaStore] Search unavailable: {self._init_error}")
+            return []
+
+        if not query or not query.strip():
+            return []
+
         results = []
 
         collections_to_search = (
@@ -115,28 +157,32 @@ class ChromaStore:
 
             try:
                 collection = self.get_collection(coll_name)
+                if collection is None:
+                    continue
+
+                import asyncio
                 query_results = collection.query(
                     query_texts=[query],
                     n_results=top_k,
                     where=where,
                 )
 
-                if query_results["ids"] and query_results["ids"][0]:
+                if query_results.get("ids") and query_results["ids"][0]:
                     for i in range(len(query_results["ids"][0])):
                         doc_id = query_results["ids"][0][i]
                         content = (
                             query_results["documents"][0][i]
-                            if query_results["documents"] and query_results["documents"][0]
+                            if query_results.get("documents") and query_results["documents"][0]
                             else ""
                         )
                         metadata = (
                             query_results["metadatas"][0][i]
-                            if query_results["metadatas"] and query_results["metadatas"][0]
+                            if query_results.get("metadatas") and query_results["metadatas"][0]
                             else {}
                         )
                         distance = (
                             query_results["distances"][0][i]
-                            if query_results["distances"] and query_results["distances"][0]
+                            if query_results.get("distances") and query_results["distances"][0]
                             else 1.0
                         )
 
@@ -167,22 +213,29 @@ class ChromaStore:
             return False
 
     def get_collection_stats(self) -> Dict[str, int]:
-        """Get document counts per collection."""
+        """Get document counts per collection. Returns empty dict on failure."""
+        if not self.is_healthy:
+            return {name: 0 for name in self.COLLECTIONS}
         stats = {}
         for name in self.COLLECTIONS:
             try:
                 collection = self.get_collection(name)
-                stats[name] = collection.count()
+                stats[name] = collection.count() if collection else 0
             except Exception:
                 stats[name] = 0
         return stats
 
     def query_by_ids(self, collection_name: str, ids: List[str]) -> Dict[str, Any]:
-        """Get documents by IDs."""
+        """Get documents by IDs. Returns empty dict on failure."""
+        if not self.is_healthy:
+            return {"ids": [], "documents": [], "metadatas": []}
         try:
             collection = self.get_collection(collection_name)
+            if collection is None:
+                return {"ids": [], "documents": [], "metadatas": []}
             return collection.get(ids=ids)
         except Exception as e:
+            print(f"[ChromaStore] query_by_ids error: {e}")
             return {"ids": [], "documents": [], "metadatas": []}
 
 
@@ -277,24 +330,38 @@ async def generate_embeddings(texts: List[str]) -> List[List[float]]:
 
 
 async def _embed_openai(texts: List[str]) -> List[List[float]]:
-    """Generate embeddings using OpenAI API."""
+    """Generate embeddings using OpenAI API, with timeout."""
     import openai
+    import httpx
 
     api_key = config.embedding.api_key
     if not api_key:
         raise ValueError("OpenAI API key not configured for embeddings")
 
-    client = openai.AsyncOpenAI(
-        api_key=api_key,
-        base_url=config.embedding.base_url or None,
-    )
+    from config import resilience
 
-    response = await client.embeddings.create(
-        input=texts,
-        model=config.embedding.model,
+    timeout = httpx.Timeout(
+        timeout=resilience.mcp_call_timeout,
+        connect=resilience.mcp_connect_timeout,
     )
+    http_client = httpx.AsyncClient(timeout=timeout)
 
-    return [item.embedding for item in response.data]
+    try:
+        client = openai.AsyncOpenAI(
+            api_key=api_key,
+            base_url=config.embedding.base_url or None,
+            http_client=http_client,
+            max_retries=1,
+        )
+
+        response = await client.embeddings.create(
+            input=texts,
+            model=config.embedding.model,
+        )
+
+        return [item.embedding for item in response.data]
+    finally:
+        await http_client.aclose()
 
 
 def _embed_simple(texts: List[str]) -> List[List[float]]:

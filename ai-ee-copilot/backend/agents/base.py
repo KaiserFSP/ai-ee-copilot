@@ -1,17 +1,28 @@
 """
-Base Agent class and Agent execution loop — now with MCP Client integration.
+Base Agent class and Agent execution loop — now with resilient MCP Client integration.
 
 Agents discover and call tools through the MCP (Model Context Protocol) server.
 This decouples tool implementation from agent logic.
+
+Network resilience features:
+  - Tool cache with TTL (auto-refresh)
+  - Automatic reconnection on connection loss
+  - Timeout on individual tool calls
+  - Graceful degradation when tools fail
 """
 import json
 import asyncio
+import time
 from typing import List, Dict, Any, Optional, AsyncIterator
 from dataclasses import dataclass, field
 from core.llm_client import (
-    get_llm_client, BaseLLMClient, ToolDef, ToolCall, ToolResult, LLMResponse
+    get_llm_client, BaseLLMClient, ToolDef, ToolCall, ToolResult, LLMResponse,
+    LLMCircuitBreakerOpen,
 )
-from core.mcp_client import BaseMCPClient, DirectMCPClient, MCPToolDef
+from core.mcp_client import (
+    BaseMCPClient, DirectMCPClient, MCPToolDef, MCPTimeoutError,
+)
+from config import resilience
 
 
 @dataclass
@@ -35,30 +46,40 @@ class AgentResult:
     tool_results: List[ToolResult] = field(default_factory=list)
     tokens_used: int = 0
     error: Optional[str] = None
+    degraded: bool = False         # True when some tools failed but agent completed
 
 
 class BaseAgent:
-    """Base agent with MCP-powered tool-calling loop."""
+    """Base agent with resilient MCP-powered tool-calling loop."""
 
     def __init__(self, config: AgentConfig):
         self.config = config
         self.llm = get_llm_client()
         self._mcp: Optional[BaseMCPClient] = config.mcp_client
         self._cached_tools: Optional[List[MCPToolDef]] = None
+        self._tool_cache_time: float = 0.0  # monotonic timestamp of last tool discovery
 
     async def _get_mcp(self) -> BaseMCPClient:
-        """Get or initialize the MCP client."""
+        """Get or initialize the MCP client. Reconnects if needed."""
         if self._mcp is None:
             self._mcp = DirectMCPClient()
         if not self._mcp.is_connected:
             await self._mcp.initialize()
+        else:
+            # Periodic health check to detect stale connections
+            await self._mcp.ensure_connected()
         return self._mcp
 
     async def _get_tool_definitions(self) -> List[MCPToolDef]:
-        """Get tool definitions from MCP server, filtered by agent permissions."""
-        if self._cached_tools is not None:
+        """Get tool definitions from MCP server, filtered by agent permissions.
+        Cache is refreshed after TTL expires."""
+        now = time.monotonic()
+        cache_age = now - self._tool_cache_time
+
+        if self._cached_tools is not None and cache_age < resilience.mcp_tool_cache_ttl:
             return self._cached_tools
 
+        # Cache expired or never filled — re-discover
         mcp = await self._get_mcp()
         all_tools = await mcp.list_tools()
 
@@ -67,6 +88,7 @@ class BaseAgent:
             all_tools = [t for t in all_tools if t.name in allowed]
 
         self._cached_tools = all_tools
+        self._tool_cache_time = now
         return all_tools
 
     def _mcp_tools_to_llm_format(self, mcp_tools: List[MCPToolDef]) -> List[ToolDef]:
@@ -83,7 +105,7 @@ class BaseAgent:
     async def _execute_mcp_tool(
         self, tool_call: ToolCall
     ) -> ToolResult:
-        """Execute a tool call through the MCP client."""
+        """Execute a tool call through the MCP client, with timeout."""
         mcp = await self._get_mcp()
         result = await mcp.call_tool(tool_call.name, tool_call.input)
 
@@ -109,7 +131,7 @@ class BaseAgent:
         # Add MCP tool availability info to system prompt
         if self._cached_tools:
             tool_names = [t.name for t in self._cached_tools]
-            system_content += f"\n\n## 可用工具 (通过MCP Server)\n你可以调用以下工具: {', '.join(tool_names)}\n使用 `tools/call` 方法来执行工具。"
+            system_content += f"\n\n## 可用工具 (通过MCP Server)\n你可以调用以下工具: {', '.join(tool_names)}\n使用 `tools/call` 方法来执行工具。如果工具调用失败，请基于已有知识和通用工程原则继续回答，不要因为工具不可用而停止。"
 
         messages.append({"role": "system", "content": system_content})
 
@@ -125,9 +147,16 @@ class BaseAgent:
         history: Optional[List[Dict[str, Any]]] = None,
         extra_context: Optional[str] = None,
     ) -> AgentResult:
-        """Run the agent with MCP-powered tool-calling loop."""
+        """Run the agent with resilient MCP-powered tool-calling loop."""
         # Discover tools from MCP first
-        mcp_tools = await self._get_tool_definitions()
+        try:
+            mcp_tools = await self._get_tool_definitions()
+        except Exception as e:
+            # Tool discovery failed — degrade gracefully: run LLM without tools
+            print(f"[{self.config.name}] Tool discovery failed: {e}. Running without tools.")
+            mcp_tools = []
+            self._cached_tools = []
+
         llm_tools = self._mcp_tools_to_llm_format(mcp_tools) if mcp_tools else None
 
         messages = self._build_messages(user_message, history, extra_context)
@@ -136,10 +165,23 @@ class BaseAgent:
         tool_results = []
         total_tokens = 0
         final_content = ""
+        degraded = False
 
         try:
             for round_num in range(self.config.max_tool_rounds + 1):
-                response = await self.llm.chat(messages, tools=llm_tools)
+                try:
+                    response = await self.llm.chat(messages, tools=llm_tools)
+                except LLMCircuitBreakerOpen as e:
+                    return AgentResult(
+                        agent_name=self.config.name,
+                        content=f"## ⚠️ LLM 服务暂时不可用\n\n{str(e)}\n\n请稍后重试或检查API配置。",
+                        tool_calls_made=tool_calls_made,
+                        tool_results=tool_results,
+                        tokens_used=total_tokens,
+                        error=str(e),
+                        degraded=True,
+                    )
+
                 total_tokens += response.usage.get("input_tokens", 0)
                 total_tokens += response.usage.get("output_tokens", 0)
 
@@ -160,10 +202,15 @@ class BaseAgent:
                         result = await self._execute_mcp_tool(tc)
                         tool_calls_made.append(tc)
                         tool_results.append(result)
+
+                        if result.is_error:
+                            degraded = True
+
                         tool_results_block.append({
                             "type": "tool_result",
                             "tool_use_id": tc.id,
-                            "content": result.content,
+                            "content": result.content if not result.is_error else
+                                f"[工具执行失败] {result.content}\n请基于你的专业知识继续分析，不要因为工具失败而中断。",
                             "is_error": result.is_error,
                         })
 
@@ -172,32 +219,30 @@ class BaseAgent:
                     if response.content:
                         final_content += response.content + "\n"
                 else:
-                    content = response.content or ""
-                    if not content.strip() and not response.tool_calls:
-                        print(f"[Agent:{self.config.name}] LLM returned empty response "
-                              f"(stop_reason={response.stop_reason}, "
-                              f"tokens_in={response.usage.get('input_tokens', 0)}, "
-                              f"tokens_out={response.usage.get('output_tokens', 0)})")
-                        final_content += ("(LLM 返回了空响应，请检查 API 配置或 cc-switch 代理是否正常工作)")
-
-                    final_content += content
+                    final_content += response.content
                     break
             else:
                 final_content += "\n\n*(已达到最大工具调用轮数)*"
-                if not final_content.strip():
-                    final_content += "(Agent 执行完成但未生成有效内容)"
 
-        except Exception as e:
-            import traceback
-            print(f"[Agent:{self.config.name}] Error: {e}")
-            traceback.print_exc()
+        except LLMCircuitBreakerOpen as e:
             return AgentResult(
                 agent_name=self.config.name,
-                content=final_content or f"处理出错: {str(e)}",
+                content=final_content or f"## ⚠️ LLM 服务暂时不可用\n\n{str(e)}\n\n请稍后重试或检查API配置。",
                 tool_calls_made=tool_calls_made,
                 tool_results=tool_results,
                 tokens_used=total_tokens,
                 error=str(e),
+                degraded=True,
+            )
+        except Exception as e:
+            return AgentResult(
+                agent_name=self.config.name,
+                content=final_content or f"## ⚠️ 处理出错\n\n{self.config.display_name}遇到错误: {str(e)[:300]}",
+                tool_calls_made=tool_calls_made,
+                tool_results=tool_results,
+                tokens_used=total_tokens,
+                error=str(e),
+                degraded=True,
             )
 
         return AgentResult(
@@ -206,6 +251,7 @@ class BaseAgent:
             tool_calls_made=tool_calls_made,
             tool_results=tool_results,
             tokens_used=total_tokens,
+            degraded=degraded,
         )
 
     async def run_stream(
@@ -214,15 +260,24 @@ class BaseAgent:
         history: Optional[List[Dict[str, Any]]] = None,
         extra_context: Optional[str] = None,
     ) -> AsyncIterator[str]:
-        """Run the agent with streaming output."""
-        mcp_tools = await self._get_tool_definitions()
+        """Run the agent with streaming output and resilient tool execution."""
+        try:
+            mcp_tools = await self._get_tool_definitions()
+        except Exception:
+            mcp_tools = []
+            self._cached_tools = []
+
         llm_tools = self._mcp_tools_to_llm_format(mcp_tools) if mcp_tools else None
 
         messages = self._build_messages(user_message, history, extra_context)
 
         try:
             for round_num in range(self.config.max_tool_rounds + 1):
-                response = await self.llm.chat(messages, tools=llm_tools)
+                try:
+                    response = await self.llm.chat(messages, tools=llm_tools)
+                except LLMCircuitBreakerOpen as e:
+                    yield f"\n\n⚠️ LLM 服务暂时不可用: {e}\n"
+                    return
 
                 if response.tool_calls and round_num < self.config.max_tool_rounds:
                     assistant_content = []
@@ -241,7 +296,8 @@ class BaseAgent:
                         tool_results_block.append({
                             "type": "tool_result",
                             "tool_use_id": tc.id,
-                            "content": result.content,
+                            "content": result.content if not result.is_error else
+                                f"[工具执行失败] {result.content}",
                             "is_error": result.is_error,
                         })
                         yield json.dumps({
@@ -260,5 +316,7 @@ class BaseAgent:
             else:
                 yield "\n\n*(已达到最大工具调用轮数)*"
 
+        except LLMCircuitBreakerOpen as e:
+            yield f"\n\n⚠️ LLM 服务暂时不可用: {e}\n"
         except Exception as e:
-            yield f"\n\n错误: {str(e)}"
+            yield f"\n\n⚠️ 错误: {str(e)[:300]}\n"

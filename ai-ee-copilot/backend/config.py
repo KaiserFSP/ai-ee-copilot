@@ -150,6 +150,66 @@ class EmbeddingConfig(BaseSettings):
     model_config = {"env_prefix": "EMBEDDING_"}
 
 
+# ============================================================
+# Network Resilience Configuration
+# ============================================================
+
+class ResilienceConfig:
+    """
+    Central configuration for all network-resilience behaviour.
+    All timeouts are in seconds; all retry counts are integers.
+    """
+
+    # ── MCP Client ────────────────────────────────────────────
+    mcp_call_timeout: float = 120.0        # max seconds for a single tool call
+    mcp_connect_timeout: float = 10.0      # max seconds for MCP server handshake
+    mcp_retry_max: int = 3                 # max retries on transient failures
+    mcp_retry_base_delay: float = 1.0      # base delay for exponential backoff
+    mcp_retry_max_delay: float = 15.0      # cap on retry delay
+    mcp_health_check_interval: float = 30.0  # seconds between connection health checks
+    mcp_tool_cache_ttl: float = 300.0      # 5 min — tool list cache lifetime
+
+    # ── LLM Client ────────────────────────────────────────────
+    llm_request_timeout: float = 300.0     # max seconds for a full LLM request
+    llm_connect_timeout: float = 30.0      # max seconds for TCP/TLS handshake
+    llm_retry_max: int = 3                 # retries (only on transient errors)
+    llm_retry_base_delay: float = 2.0      # base delay for LLM retry backoff
+    llm_circuit_breaker_threshold: int = 5  # consecutive failures to open circuit
+    llm_circuit_breaker_recovery: float = 60.0  # seconds before half-open trial
+
+    # ── Agent Execution ───────────────────────────────────────
+    agent_execution_timeout: float = 600.0  # max seconds for one agent.run()
+    agent_tool_round_timeout: float = 120.0  # max seconds for one tool-calling round
+
+    # ── HTTP Client (aiohttp / httpx) ─────────────────────────
+    http_pool_max_connections: int = 4
+    http_pool_max_keepalive: int = 2
+    http_keepalive_timeout: float = 30.0
+
+    # ── ChromaDB ──────────────────────────────────────────────
+    chroma_search_timeout: float = 30.0    # max seconds for a vector search
+
+    @classmethod
+    def from_env(cls) -> "ResilienceConfig":
+        """Override any field via RESILIENCE_<FIELD> env var."""
+        inst = cls()
+        import os
+        for field_name in cls.__annotations__:
+            env_key = f"RESILIENCE_{field_name.upper()}"
+            env_val = os.getenv(env_key)
+            if env_val is not None:
+                typ = cls.__annotations__[field_name]
+                try:
+                    setattr(inst, field_name, typ(env_val))
+                except (ValueError, TypeError):
+                    pass
+        return inst
+
+
+# Global resilience config
+resilience = ResilienceConfig.from_env()
+
+
 class AppConfig:
     """Global application configuration."""
 
