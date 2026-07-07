@@ -1,6 +1,9 @@
 import subprocess
 import time
+from pathlib import Path
 
-subprocess.run('cd /d F:\\lmuiwlbk\\ai-ee-copilot && start start.bat',shell=True)
+ROOT = Path(__file__).parent
+
+subprocess.run(f'cd /d "{ROOT}" && start start.bat', shell=True)
 time.sleep(15)
-subprocess.run('cd /d F:\\lmuiwlbk\\ai-ee-copilot && npm run dev',shell=True)
+subprocess.run(f'cd /d "{ROOT}" && npm run dev', shell=True)
