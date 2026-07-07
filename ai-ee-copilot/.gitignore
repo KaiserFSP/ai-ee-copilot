@@ -40,6 +40,8 @@ release/
 .env.development.local
 .env.test.local
 .env.production.local
+!**/.env.example
+!.env.example
 
 # ============================================================
 # Database & User Data
@@ -49,6 +51,16 @@ release/
 *.db-wal
 *.sqlite
 *.sqlite3
+
+# ============================================================
+# Runtime data (sessions, messages, uploads, exports, config)
+# ============================================================
+data/
+uploads/
+exports/
+knowledge_base/
+*.json.bak
+config.local.json
 
 # ============================================================
 # ChromaDB (vector DB persistence — generated locally)
