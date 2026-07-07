@@ -46,6 +46,19 @@ async def lifespan(app: FastAPI):
     app.state.mcp_transport = get_mcp_transport()
     print(f"[Backend] MCP Server ready: {mcp.SERVER_NAME} v{mcp.SERVER_VERSION} ({len(mcp.list_tools())} tools)")
 
+    # Initialize JLC MCP Client (嘉立创 EDA) — optional, graceful degradation if not available
+    try:
+        from core.jlc_mcp_client import init_jlc_client
+        jlc_ok = await init_jlc_client()
+        if jlc_ok:
+            from core.jlc_mcp_client import get_jlc_client
+            jlc = get_jlc_client()
+            print(f"[Backend] JLC MCP Client ready: {jlc.tool_count} tools available")
+        else:
+            print("[Backend] JLC MCP Client not available (jlcmcp may not be built or gateway not running)")
+    except Exception as e:
+        print(f"[Backend] JLC MCP Client init skipped: {e}")
+
     # Initialize engineering rules engine
     rules = get_all_rules()
     print(f"[Backend] Rules engine loaded: {len(rules)} engineering rules")
@@ -58,6 +71,12 @@ async def lifespan(app: FastAPI):
 
     # Shutdown
     print(f"[Backend] Shutting down...")
+    # Shutdown JLC MCP client
+    try:
+        from core.jlc_mcp_client import shutdown_jlc_client
+        await shutdown_jlc_client()
+    except Exception:
+        pass
 
 
 # ---- App ----

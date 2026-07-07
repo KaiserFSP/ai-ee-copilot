@@ -15,6 +15,7 @@ const AGENT_LABELS: Record<AgentType, string> = {
   pcb: 'PCB审查',
   test: '测试分析',
   knowledge: '知识检索',
+  jlc: '嘉立创EDA',
 }
 
 const AGENT_COLORS: Record<AgentType, string> = {
@@ -23,6 +24,7 @@ const AGENT_COLORS: Record<AgentType, string> = {
   pcb: 'text-amber-500 bg-amber-50 dark:bg-amber-950',
   test: 'text-blue-500 bg-blue-50 dark:bg-blue-950',
   knowledge: 'text-purple-500 bg-purple-50 dark:bg-purple-950',
+  jlc: 'text-cyan-500 bg-cyan-50 dark:bg-cyan-950',
 }
 
 export function MessageBubble({ message, isStreaming }: MessageBubbleProps) {

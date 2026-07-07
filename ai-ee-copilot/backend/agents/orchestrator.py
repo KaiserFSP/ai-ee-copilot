@@ -134,6 +134,7 @@ WORKLOAD_ANALYSIS_PROMPT = """你是一个**资深电子工程项目经理**，�
 | pcb | PCB布局审查、EMC风险检测、走线规则检查、爬电距离验证 | 检查PCB Layout EMC隐患、验证安规间距、散热评估 |
 | test | 测试数据分析、不良诊断、5W2H分析、波形异常检测 | 分析试产测试数据、判读不良品、生成5W2H报告 |
 | knowledge | 历史案例检索、安规标准查询、规格书参数提取 | 查询类似问题的历史解决方案、引用GB/IEC标准条款 |
+| jlc | 嘉立创EDA操作、PCB/原理图状态查询、元件布局、走线、铺铜、DRC检查、阻抗计算 | 在嘉立创EDA中查询PCB状态、移动元件、调整走线、铺铜、运行DRC |
 
 ## 你的任务
 
@@ -745,6 +746,7 @@ class Orchestrator:
                 agent_label = {
                     "bom": "BOM管家", "pcb": "PCB审查",
                     "test": "测试分析师", "knowledge": "知识检索",
+                    "jlc": "嘉立创EDA",
                 }.get(t.planned.agent_name, t.planned.agent_name)
                 preview = (t.result.content or "")[:600]
                 results_summary_parts.append(
@@ -1016,6 +1018,7 @@ class Orchestrator:
                     agent_label = {
                         "bom": "BOM管家", "pcb": "PCB审查",
                         "test": "测试分析师", "knowledge": "知识检索",
+                        "jlc": "嘉立创EDA",
                     }.get(task.planned.agent_name, task.planned.agent_name)
 
                     extra = ""
@@ -1217,7 +1220,8 @@ class Orchestrator:
         """Generate summary without LLM (offline fallback)."""
         parts = ["## 📊 执行摘要 (离线模式)\n"]
         labels = {"bom": "BOM管家", "pcb": "PCB审查",
-                  "test": "测试分析师", "knowledge": "知识检索"}
+                  "test": "测试分析师", "knowledge": "知识检索",
+                  "jlc": "嘉立创EDA"}
         for name, result in agent_results.items():
             label = labels.get(name, name)
             if result.error:
@@ -1372,7 +1376,8 @@ class Orchestrator:
         """Aggregate results without LLM (circuit breaker open)."""
         parts = ["## 📊 分析结果 (离线模式)\n"]
         labels = {"bom": "BOM管家", "pcb": "PCB审查",
-                  "test": "测试分析师", "knowledge": "知识检索"}
+                  "test": "测试分析师", "knowledge": "知识检索",
+                  "jlc": "嘉立创EDA"}
 
         for name, result in agent_results.items():
             label = labels.get(name, name)

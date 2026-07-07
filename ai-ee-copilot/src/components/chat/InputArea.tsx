@@ -195,7 +195,7 @@ export function InputArea() {
           ref={fileInputRef}
           type="file"
           multiple
-          accept=".xlsx,.xls,.csv,.pdf,.png,.jpg,.jpeg,.gif,.bmp,.webp,.gbr,.gbl,.gtl,.gts,.gbs,.gto,.gbo,.gko,.gpt,.gpb,.drl,.txt,.md,.py,.zip,.rar,.7z,.tar,.gz"
+          accept=".xlsx,.xls,.csv,.pdf,.png,.jpg,.jpeg,.gif,.bmp,.webp,.gbr,.gbl,.gtl,.gts,.gbs,.gto,.gbo,.gko,.gpt,.gpb,.drl,.txt,.md,.py,.zip,.rar,.7z,.tar,.gz,.json,.lceda,.lcpro,.epro,.sch,.schdoc,.pcb,.pcbdoc"
           className="hidden"
           onChange={(e) => handleFileSelect(e.target.files)}
         />
@@ -253,6 +253,8 @@ function detectFileType(
   if (['txt', 'md', 'markdown'].includes(ext)) return 'text'
   if (ext === 'py') return 'python'
   if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext)) return 'archive'
+  if (['json', 'lceda', 'lcpro', 'epro', 'sch', 'schdoc', 'pcb', 'pcbdoc'].includes(ext))
+    return 'eda_project'
 
   return 'other'
 }

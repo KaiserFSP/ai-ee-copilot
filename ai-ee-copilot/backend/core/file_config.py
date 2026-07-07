@@ -122,6 +122,16 @@ SUPPORTED_TYPES: List[FileTypeDef] = [
         },
         max_size_override=100 * 1024 * 1024,  # archives can be larger
     ),
+    FileTypeDef(
+        key="eda_project",
+        label="EDA 工程文件",
+        extensions={".json", ".lceda", ".lcpro", ".epro", ".sch", ".schdoc", ".pcb", ".pcbdoc"},
+        mime_types={
+            "application/json",
+            "application/octet-stream",
+        },
+        parser="parse_eda_project",
+    ),
 ]
 
 
