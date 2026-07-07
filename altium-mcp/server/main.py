@@ -54,7 +54,7 @@ class AltiumConfig:
         self.altium_exe_path = ""
         self.script_path = str(DEFAULT_SCRIPT_PATH)
         self.load_config()
-    
+
     def load_config(self):
         """Load configuration from file or create default if it doesn't exist"""
         if CONFIG_FILE.exists():
@@ -66,158 +66,294 @@ class AltiumConfig:
                 logger.info(f"Loaded configuration from {CONFIG_FILE}")
             except Exception as e:
                 logger.error(f"Error loading configuration: {e}")
-                self._create_default_config()
+                self._discover_and_save()
         else:
             logger.info("No configuration file found, creating default")
-            self._create_default_config()
-    
-    def _create_default_config(self):
-        """Create a default configuration file with improved Altium executable discovery"""
-        
-        # Try to find Altium directories dynamically
-        altium_base_path = r"C:\Program Files\Altium"
-        altium_exe_path = None
-        
-        if os.path.exists(altium_base_path):
-            # Find all directories that match the pattern AD*
-            ad_dirs = glob.glob(os.path.join(altium_base_path, "AD*"))
-            
-            if ad_dirs:
-                # Sort directories by version number (extract the number after "AD")
-                def get_version_number(dir_path):
-                    match = re.search(r"AD(\d+)", os.path.basename(dir_path))
-                    if match:
-                        return int(match.group(1))
-                    return 0
-                
-                # Sort directories by version number (highest first)
-                ad_dirs.sort(key=get_version_number, reverse=True)
-                
-                # Try each directory until we find one with X2.EXE
-                for ad_dir in ad_dirs:
-                    potential_exe = os.path.join(ad_dir, "X2.EXE")
-                    if os.path.exists(potential_exe):
-                        altium_exe_path = potential_exe
-                        break
-        
-        # Set the found path (or empty string if nothing found)
-        self.altium_exe_path = altium_exe_path if altium_exe_path else ""
-        
-        # Save the configuration
+            self._discover_and_save()
+
+    def _discover_and_save(self):
+        """Run auto-discovery and persist the result."""
+        self.altium_exe_path = self._discover_altium_exe() or ""
         self.save_config()
-    
+
+    # ------------------------------------------------------------------
+    # Auto-discovery: registry -> filesystem -> None
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _discover_altium_exe():
+        """
+        Find X2.EXE on this machine. Returns an absolute path string, or None.
+
+        Discovery order:
+          1. Windows registry (HKLM\SOFTWARE\Altium\Builds) - handles any
+             install path regardless of drive or folder name.
+          2. Filesystem scan of common directories - catches portable /
+             non-standard installs that didn't write registry keys.
+        """
+        path = AltiumConfig._find_from_registry()
+        if path:
+            logger.info(f"Discovered Altium via registry: {path}")
+            return path
+
+        path = AltiumConfig._find_from_filesystem()
+        if path:
+            logger.info(f"Discovered Altium via filesystem: {path}")
+            return path
+
+        return None
+
+    @staticmethod
+    def _find_from_registry():
+        """Search Windows registry for Altium installations. Returns str or None."""
+        import winreg
+
+        candidates = []  # (exe_path, version_string)
+
+        registry_roots = [
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Altium\Builds"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Altium\Builds"),
+        ]
+
+        for hkey, subkey in registry_roots:
+            try:
+                builds_key = winreg.OpenKey(hkey, subkey)
+            except OSError:
+                continue
+
+            i = 0
+            while True:
+                try:
+                    build_name = winreg.EnumKey(builds_key, i)
+                except OSError:
+                    break
+
+                try:
+                    with winreg.OpenKey(builds_key, build_name) as build_key:
+                        try:
+                            install_path = winreg.QueryValueEx(build_key, "ProgramsInstallPath")[0]
+                        except OSError:
+                            i += 1
+                            continue
+
+                        exe = os.path.join(install_path, "X2.EXE")
+                        if not os.path.isfile(exe):
+                            i += 1
+                            continue
+
+                        version = ""
+                        try:
+                            version = winreg.QueryValueEx(build_key, "Version")[0]
+                        except OSError:
+                            pass
+
+                        candidates.append((exe, version))
+                except OSError:
+                    pass
+
+                i += 1
+
+            builds_key.Close()
+
+        if candidates:
+            candidates.sort(key=lambda x: _version_tuple(x[1]), reverse=True)
+            logger.info(f"Registry candidates: {[c[0] for c in candidates]}")
+            return candidates[0][0]
+
+        return None
+
+    @staticmethod
+    def _find_from_filesystem():
+        """
+        Scan default install locations for X2.EXE.
+
+        Only checks the well-known Altium install paths under Program Files.
+        Does NOT scan arbitrary drive roots or guess folder names - the
+        registry is the authoritative source for non-standard installs, and
+        for truly unusual setups the manual file dialog is the right fallback.
+
+        Searches:
+          - %ProgramFiles%\Altium\*\X2.EXE
+          - %ProgramFiles(x86)%\Altium\*\X2.EXE
+
+        Returns str or None.
+        """
+        candidates = []
+
+        prog = os.environ.get("ProgramFiles", r"C:\Program Files")
+        prog_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+
+        search_roots = [os.path.join(prog, "Altium")]
+        if os.path.isdir(prog_x86) and prog_x86 != prog:
+            search_roots.append(os.path.join(prog_x86, "Altium"))
+
+        for root in search_roots:
+            if not os.path.isdir(root):
+                continue
+            try:
+                for entry in os.scandir(root):
+                    if entry.is_dir():
+                        exe = os.path.join(entry.path, "X2.EXE")
+                        if os.path.isfile(exe):
+                            candidates.append(exe)
+            except OSError:
+                continue
+
+        if candidates:
+            candidates.sort(key=lambda p: _version_tuple(p), reverse=True)
+            return candidates[0]
+
+        return None
+
+    # ------------------------------------------------------------------
+    # Config persistence
+    # ------------------------------------------------------------------
+
     def save_config(self):
         """Save configuration to file"""
         config = {
             "altium_exe_path": self.altium_exe_path,
             "script_path": self.script_path
         }
-        
+
         try:
             with open(CONFIG_FILE, "w") as f:
                 json.dump(config, f, indent=2)
             logger.info(f"Saved configuration to {CONFIG_FILE}")
         except Exception as e:
             logger.error(f"Error saving configuration: {e}")
-    
+
+    # ------------------------------------------------------------------
+    # Path verification (called on every startup)
+    # ------------------------------------------------------------------
+
     def verify_paths(self):
         """Verify that the paths in the configuration exist, prompt for input if they don't"""
 
-        # Initialize variables
         root = None
         paths_verified = True
-        
-        # Check Altium executable
+
+        # --- Altium executable ---
         if not self.altium_exe_path or not os.path.exists(self.altium_exe_path):
             paths_verified = False
-            
-            # Before prompting, try an automatic discovery
-            altium_base_path = r"C:\Program Files\Altium"
-            if os.path.exists(altium_base_path):
-                logger.info(f"Attempting automatic discovery in {altium_base_path}")
-                # Find all directories that match the pattern AD*
-                ad_dirs = glob.glob(os.path.join(altium_base_path, "AD*"))
-                
-                if ad_dirs:
-                    # Sort directories by version number (extract the number after "AD")
-                    def get_version_number(dir_path):
-                        match = re.search(r"AD(\d+)", os.path.basename(dir_path))
-                        if match:
-                            return int(match.group(1))
-                        return 0
-                    
-                    # Sort directories by version number (highest first)
-                    ad_dirs.sort(key=get_version_number, reverse=True)
-                    
-                    # Try each directory until we find one with X2.EXE
-                    for ad_dir in ad_dirs:
-                        potential_exe = os.path.join(ad_dir, "X2.EXE")
-                        if os.path.exists(potential_exe):
-                            self.altium_exe_path = potential_exe
-                            logger.info(f"Automatically found Altium at: {self.altium_exe_path}")
-                            print(f"Automatically found Altium at: {self.altium_exe_path}")
-                            paths_verified = True
-                            break
-            
-            # If automatic discovery failed, prompt for input
-            if not self.altium_exe_path or not os.path.exists(self.altium_exe_path):
+
+            # Try auto-discovery first (registry + filesystem)
+            discovered = self._discover_altium_exe()
+            if discovered:
+                self.altium_exe_path = discovered
+                logger.info(f"Automatically found Altium at: {self.altium_exe_path}")
+                print(f"Automatically found Altium at: {self.altium_exe_path}")
+                paths_verified = True
+            else:
+                # Manual fallback - file dialog
                 if root is None:
-                    import tkinter as tk
-                    from tkinter import filedialog
                     root = tk.Tk()
-                    root.withdraw()  # Hide the main window
-                
+                    root.withdraw()
+
+                initial = _pick_initial_dir()
+
                 logger.info("Altium executable not found. Prompting user for selection...")
-                print(f"Altium executable not found. Searched in:")
-                print(f"  - Automatically scanned C:\\Program Files\\Altium\\AD*\\X2.EXE")
+                print("Altium executable not found. Searched:")
+                print("  - Windows registry (HKLM\SOFTWARE\Altium\Builds)")
+                print("  - Common filesystem locations")
                 print(f"  - Last known path: {self.altium_exe_path}")
                 print("Please select the Altium X2.EXE file...")
-                
+
                 self.altium_exe_path = filedialog.askopenfilename(
-                    title="Select Altium Executable",
-                    filetypes=[("Executable files", "*.exe")],  # Only allow .exe files
-                    initialdir="C:/Program Files/Altium"
+                    title="Select Altium Executable (X2.EXE)",
+                    filetypes=[("Altium Executable", "X2.EXE"), ("Executable files", "*.exe")],
+                    initialdir=initial,
                 )
-                
+
                 if not self.altium_exe_path:
-                    logger.error("No Altium executable selected. Some functionality may not work.")
-                    print("Warning: No Altium executable selected. Automatic script execution will be disabled.")
+                    logger.error("No Altium executable selected.")
+                    print("Warning: No Altium executable selected. Script execution will be disabled.")
                     paths_verified = False
-        
-        # Check script path
+
+        # --- Script project ---
         if not os.path.exists(self.script_path):
             paths_verified = False
-            
+
             if root is None:
-                import tkinter as tk
-                from tkinter import filedialog
                 root = tk.Tk()
-                root.withdraw()  # Hide the main window
-            
-            logger.info(f"Script file not found at {self.script_path}. Prompting user for selection...")
-            print(f"Script file not found at {self.script_path}. Please select the Altium project file...")
-            
+                root.withdraw()
+
+            logger.info(f"Script file not found at {self.script_path}. Prompting user...")
+            print(f"Script file not found at {self.script_path}.")
+            print("Please select the Altium_API.PrjScr file...")
+
             selected_path = filedialog.askopenfilename(
-                title="Select Altium Project File",
-                filetypes=[("Altium Project files", "*.PrjScr")],  # Changed to PrjScr for script project
-                initialdir=str(MCP_DIR)
+                title="Select Altium Script Project",
+                filetypes=[("Altium Project files", "*.PrjScr")],
+                initialdir=str(MCP_DIR),
             )
-            
+
             if selected_path:
                 self.script_path = selected_path
             else:
-                logger.error("No script file selected. Some functionality may not work.")
-                print("Warning: No script file selected. Please make sure to create one.")
+                logger.error("No script file selected.")
+                print("Warning: No script file selected.")
                 paths_verified = False
-        
+
         # Clean up tkinter root if created
         if root is not None:
             root.destroy()
-        
+
         # Save the updated configuration
         self.save_config()
-        
+
         return paths_verified
+
+
+# ------------------------------------------------------------------
+# Discovery helpers (module-level)
+# ------------------------------------------------------------------
+
+def _version_tuple(source):
+    """
+    Extract a sortable version tuple from a version string or file path.
+
+    Handles forms like:
+        "18.1.9.240"          -> (18, 1, 9, 240)
+        "E:\AD18\X2.EXE"     -> (18,)
+        "C:\...\Altium\AD25\X2.EXE" -> (25,)
+    Returns an empty tuple when nothing can be parsed.
+    """
+    # Try dotted version first (registry value)
+    m = re.match(r"(\d+(?:\.\d+)*)", str(source))
+    if m:
+        try:
+            return tuple(int(p) for p in m.group(1).split("."))
+        except ValueError:
+            pass
+
+    # Fall back to AD-number in a file path
+    m = re.search(r"AD(\d+)", str(source))
+    if m:
+        return (int(m.group(1)),)
+
+    return ()
+
+
+def _pick_initial_dir():
+    """
+    Return a sensible initial directory for the X2.EXE file-open dialog.
+    Checks default install paths first, falls back to the user's home directory.
+    """
+    candidates = []
+    prog = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pf_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+
+    candidates.append(os.path.join(prog, "Altium"))
+    if prog != pf_x86:
+        candidates.append(os.path.join(pf_x86, "Altium"))
+
+    for d in candidates:
+        if os.path.isdir(d):
+            return d
+
+    return str(Path.home())
+
 
 class AltiumBridge:
     def __init__(self):

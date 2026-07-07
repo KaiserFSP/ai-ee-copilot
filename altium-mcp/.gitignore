@@ -1,18 +1,30 @@
-# Python-generated files
-Useful_Altium_Scripts
+# Virtual environments
+.venv/
+server/.venv/
+venv/
+
+# Python bytecode
+__pycache__/
+__Previews/
+History/
+*.py[cod]
+*.egg-info/
+
+# Local configuration (machine-specific paths)
+server/config.json
+
+# Logs
+*.log
+
+# Legacy bundled dependencies
 server/lib/
-*__pycache__/
-*__Previews/
-*History/
-*.py[oc]
+
+# Build artifacts
 build/
 dist/
 wheels/
-*.egg-info
-*.log
-*.json
-*.png
 *.dxt
 
-# Virtual environments
-.venv
+# OS files
+.DS_Store
+Thumbs.db
