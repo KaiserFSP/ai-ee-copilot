@@ -311,3 +311,10 @@ def get_llm_client() -> BaseLLMClient:
     if _llm_client is None:
         _llm_client = create_llm_client()
     return _llm_client
+
+
+def reset_llm_client():
+    """Force-recreate the LLM client on next get_llm_client() call.
+    Must be called after config.llm settings change at runtime (e.g. mode switch)."""
+    global _llm_client
+    _llm_client = None

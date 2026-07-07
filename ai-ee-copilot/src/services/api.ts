@@ -54,7 +54,8 @@ export const apiService = {
     message: Message,
     onChunk: (chunk: string, agentType?: string) => void,
     onComplete: (fullContent: string, agentType?: string) => void,
-    onError: (error: string) => void
+    onError: (error: string) => void,
+    onThinking?: (text: string, agentType?: string) => void
   ): Promise<void> {
     // Extract text and files from message
     const textContent = message.content
@@ -118,6 +119,10 @@ export const apiService = {
             if (parsed.event === 'error') {
               onError(parsed.data?.message || '未知错误')
               return
+            }
+
+            if (parsed.event === 'thinking') {
+              onThinking?.(parsed.data?.content || parsed.content || '', parsed.agentType)
             }
 
             if (parsed.event === 'message') {

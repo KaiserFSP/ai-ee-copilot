@@ -7,6 +7,7 @@ interface ChatState {
   isLoading: boolean
   streamingContent: string
   streamingAgentType: AgentType | null
+  thinkingText: string
   error: string | null
 
   // File uploads in current session
@@ -23,6 +24,7 @@ interface ChatState {
   setStreamingContent: (content: string) => void
   appendStreamingContent: (chunk: string) => void
   setStreamingAgentType: (agentType: AgentType | null) => void
+  setThinkingText: (text: string) => void
   setError: (error: string | null) => void
 
   addPendingFile: (file: FileAttachment) => void
@@ -48,6 +50,7 @@ export const useChatStore = create<ChatState>()((set, get) => ({
   isLoading: false,
   streamingContent: '',
   streamingAgentType: null,
+  thinkingText: '',
   error: null,
   pendingFiles: [],
 
@@ -69,13 +72,14 @@ export const useChatStore = create<ChatState>()((set, get) => ({
     })),
 
   clearMessages: () =>
-    set({ messages: [], streamingContent: '', streamingAgentType: null, error: null }),
+    set({ messages: [], streamingContent: '', streamingAgentType: null, thinkingText: '', error: null }),
 
   setLoading: (loading) => set({ isLoading: loading }),
   setStreamingContent: (content) => set({ streamingContent: content }),
   appendStreamingContent: (chunk) =>
     set((state) => ({ streamingContent: state.streamingContent + chunk })),
   setStreamingAgentType: (agentType) => set({ streamingAgentType: agentType }),
+  setThinkingText: (text) => set({ thinkingText: text }),
   setError: (error) => set({ error }),
 
   addPendingFile: (file) =>

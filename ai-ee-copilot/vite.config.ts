@@ -4,9 +4,14 @@ import electron from 'vite-plugin-electron'
 import renderer from 'vite-plugin-electron-renderer'
 import path from 'path'
 
-export default defineConfig({
-  plugins: [
-    react(),
+// Set VITE_BROWSER_ONLY=true to run without Electron (pure browser mode).
+// Useful for development when you only need the React UI.
+const browserOnly = process.env.VITE_BROWSER_ONLY === 'true'
+
+const plugins: any[] = [react()]
+
+if (!browserOnly) {
+  plugins.push(
     electron([
       {
         entry: 'electron/main.ts',
@@ -35,7 +40,11 @@ export default defineConfig({
       }
     ]),
     renderer()
-  ],
+  )
+}
+
+export default defineConfig({
+  plugins,
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src')

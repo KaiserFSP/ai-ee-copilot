@@ -47,6 +47,33 @@ export default function App() {
         if (sessionList.length > 0) {
           setSessions(sessionList)
           setActiveSession(sessionList[0].id)
+        } else {
+          // No sessions exist yet — auto-create one so the user can start chatting immediately
+          try {
+            const result = await apiService.createSession({})
+            const newSession = {
+              id: result.id,
+              projectId: result.projectId ?? null,
+              title: result.title,
+              createdAt: result.createdAt,
+              updatedAt: result.updatedAt,
+              isPinned: result.isPinned ?? false,
+              messageCount: result.messageCount ?? 0,
+            }
+            useSessionStore.getState().addSession(newSession)
+          } catch {
+            // Backend unreachable — create a local-only session so the UI is usable
+            const localSession = {
+              id: `session-${Date.now()}`,
+              projectId: null,
+              title: '新会话',
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              isPinned: false,
+              messageCount: 0,
+            }
+            useSessionStore.getState().addSession(localSession)
+          }
         }
       } catch (err) {
         console.error('Failed to load data from backend:', err)

@@ -172,15 +172,28 @@ class BaseAgent:
                     if response.content:
                         final_content += response.content + "\n"
                 else:
-                    final_content += response.content
+                    content = response.content or ""
+                    if not content.strip() and not response.tool_calls:
+                        print(f"[Agent:{self.config.name}] LLM returned empty response "
+                              f"(stop_reason={response.stop_reason}, "
+                              f"tokens_in={response.usage.get('input_tokens', 0)}, "
+                              f"tokens_out={response.usage.get('output_tokens', 0)})")
+                        final_content += ("(LLM 返回了空响应，请检查 API 配置或 cc-switch 代理是否正常工作)")
+
+                    final_content += content
                     break
             else:
                 final_content += "\n\n*(已达到最大工具调用轮数)*"
+                if not final_content.strip():
+                    final_content += "(Agent 执行完成但未生成有效内容)"
 
         except Exception as e:
+            import traceback
+            print(f"[Agent:{self.config.name}] Error: {e}")
+            traceback.print_exc()
             return AgentResult(
                 agent_name=self.config.name,
-                content=final_content or "处理出错",
+                content=final_content or f"处理出错: {str(e)}",
                 tool_calls_made=tool_calls_made,
                 tool_results=tool_results,
                 tokens_used=total_tokens,
