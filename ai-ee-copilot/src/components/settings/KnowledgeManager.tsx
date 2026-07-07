@@ -1,10 +1,11 @@
 /**
  * Knowledge Base Management UI component.
  */
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import {
   BookOpen, Upload, Trash2, Search, Database,
-  FileText, Shield, Cpu, Tag, RefreshCw, Plus, Download
+  FileText, Shield, Cpu, Tag, RefreshCw, Plus, Download,
+  AlertTriangle, X
 } from 'lucide-react'
 import { apiService } from '@/services/api'
 
@@ -29,6 +30,9 @@ export function KnowledgeManager() {
   const [selectedCategory, setSelectedCategory] = useState<string>('all')
   const [isLoading, setIsLoading] = useState(false)
   const [isSeeding, setIsSeeding] = useState(false)
+  const [isUploading, setIsUploading] = useState(false)
+  const [fileError, setFileError] = useState<string | null>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
 
   // Load stats on mount
   useEffect(() => {
@@ -46,18 +50,40 @@ export function KnowledgeManager() {
 
   const handleSeed = async () => {
     setIsSeeding(true)
+    setFileError(null)
     try {
       await apiService.seedKnowledge()
       await loadStats()
-    } catch (e) {
-      console.error('Failed to seed knowledge base:', e)
+    } catch (e: any) {
+      setFileError(e?.message || '导入预置数据失败')
     }
     setIsSeeding(false)
+  }
+
+  // Upload document to knowledge base
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files
+    if (!files || files.length === 0) return
+    setFileError(null)
+    setIsUploading(true)
+    for (let i = 0; i < files.length; i++) {
+      try {
+        await apiService.uploadKnowledgeDocument(files[i], selectedCategory)
+      } catch (err: any) {
+        setFileError(err?.message || '知识文档上传失败')
+        break
+      }
+    }
+    await loadStats()
+    setIsUploading(false)
+    // Reset input so same file can be re-selected
+    if (fileInputRef.current) fileInputRef.current.value = ''
   }
 
   const handleSearch = async () => {
     if (!searchQuery.trim()) return
     setIsLoading(true)
+    setFileError(null)
     try {
       const results = await apiService.searchKnowledge({
         query: searchQuery,
@@ -65,19 +91,20 @@ export function KnowledgeManager() {
         topK: 20,
       })
       setEntries(results)
-    } catch (e) {
-      console.error('Search failed:', e)
+    } catch (e: any) {
+      setFileError(e?.message || '搜索失败')
     }
     setIsLoading(false)
   }
 
   const handleDelete = async (id: string) => {
+    setFileError(null)
     try {
       await apiService.deleteKnowledge(id)
       setEntries(prev => prev.filter(e => e.id !== id))
       await loadStats()
-    } catch (e) {
-      console.error('Delete failed:', e)
+    } catch (e: any) {
+      setFileError(e?.message || '删除失败')
     }
   }
 
@@ -146,6 +173,20 @@ export function KnowledgeManager() {
         </div>
       </div>
 
+      {/* Error banner */}
+      {fileError && (
+        <div className="mx-3 mt-2 flex items-start gap-3 p-3 rounded-xl bg-destructive/10 border border-destructive/30 text-sm">
+          <AlertTriangle className="w-4 h-4 text-destructive shrink-0 mt-0.5" />
+          <div className="flex-1">
+            <div className="font-medium text-destructive">上传失败</div>
+            <div className="text-xs text-muted-foreground mt-0.5 whitespace-pre-wrap break-all">{fileError}</div>
+          </div>
+          <button onClick={() => setFileError(null)} className="shrink-0">
+            <X className="w-4 h-4 text-muted-foreground hover:text-foreground" />
+          </button>
+        </div>
+      )}
+
       {/* Actions */}
       <div className="flex items-center gap-2 px-4 py-2 border-b border-border">
         <button
@@ -160,10 +201,26 @@ export function KnowledgeManager() {
           )}
           导入预置数据
         </button>
-        <button className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-muted hover:bg-muted/80 transition-colors">
-          <Upload className="w-3.5 h-3.5" />
+        <button
+          onClick={() => fileInputRef.current?.click()}
+          disabled={isUploading}
+          className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-muted hover:bg-muted/80 transition-colors disabled:opacity-50"
+        >
+          {isUploading ? (
+            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+          ) : (
+            <Upload className="w-3.5 h-3.5" />
+          )}
           上传文档
         </button>
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          accept=".pdf,.txt,.md,.markdown"
+          className="hidden"
+          onChange={handleFileUpload}
+        />
       </div>
 
       {/* Results List */}

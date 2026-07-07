@@ -16,6 +16,7 @@ from pydantic import BaseModel
 import aiofiles
 
 from config import config
+from core.file_config import detect_file_type, validate_upload, UPLOAD_MAX_SIZE_BYTES
 from db import init_db, get_db, Project, Session, Message, Document
 from agents import setup_orchestrator, Orchestrator
 from knowledge import get_chroma_store, seed_knowledge_base
@@ -87,8 +88,9 @@ async def health_check():
         llm_info = {
             "provider": config.llm.provider,
             "model": config.llm.model,
-            "base_url": config.llm.base_url or "https://api.anthropic.com",
-            "has_api_key": bool(config.llm.api_key),
+            "mode": config.llm.mode,
+            "base_url": config.llm.effective_base_url or "https://api.anthropic.com",
+            "has_api_key": bool(config.llm.effective_api_key),
         }
     except Exception:
         llm_info = {"error": "LLM client not initialized"}
@@ -218,27 +220,30 @@ def format_sse(event: str, data: dict) -> str:
 # ---- File Upload ----
 @app.post("/api/files/upload")
 async def upload_file(file: UploadFile = File(...)):
-    """Upload a file for analysis."""
-    # Generate unique filename
+    """Upload a file for analysis — validated + safe."""
+    filename = file.filename or ""
+
+    # --- validate before touching the file ---
+    err = validate_upload(filename, file.size or 0, file.content_type or "", category="general")
+    if err:
+        raise HTTPException(status_code=400, detail=err)
+
     file_id = str(uuid.uuid4())
-    ext = Path(file.filename).suffix if file.filename else ""
+    ext = Path(filename).suffix if filename else ""
     saved_name = f"{file_id}{ext}"
     saved_path = config.uploads_dir / saved_name
 
-    # Save file
+    content = await file.read()
     async with aiofiles.open(saved_path, "wb") as f:
-        content = await file.read()
         await f.write(content)
 
-    # Detect file type
-    file_type = detect_file_type(file.filename or "", file.content_type or "")
+    file_type = detect_file_type(filename, file.content_type or "")
 
-    # Save to database
     db = get_db()
     try:
         doc = Document(
             id=file_id,
-            filename=file.filename,
+            filename=filename,
             file_path=str(saved_path),
             file_type=file_type,
             file_size=len(content),
@@ -246,32 +251,19 @@ async def upload_file(file: UploadFile = File(...)):
         )
         db.add(doc)
         db.commit()
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"文件保存失败: {e}")
     finally:
         db.close()
 
     return {
         "fileId": file_id,
         "filePath": str(saved_path),
-        "filename": file.filename,
+        "filename": filename,
         "fileType": file_type,
         "fileSize": len(content),
     }
-
-
-def detect_file_type(filename: str, mime_type: str) -> str:
-    """Detect the file type from filename and mime type."""
-    ext = filename.lower().split(".")[-1] if "." in filename else ""
-
-    if ext in ("xlsx", "xls", "csv"):
-        return "excel"
-    elif ext == "pdf":
-        return "pdf"
-    elif ext in ("png", "jpg", "jpeg", "gif", "bmp", "webp"):
-        return "image"
-    elif ext in ("gbr", "gbl", "gtl", "gbs", "gbo", "gko"):
-        return "gerber"
-    else:
-        return "other"
 
 
 # ---- Project Endpoints ----
@@ -484,31 +476,31 @@ async def upload_knowledge_document(
     file: UploadFile = File(...),
     category: str = "user_docs",
 ):
-    """Upload a document to the knowledge base."""
-    import tempfile
+    """Upload a document to the knowledge base — validated + safe parsing."""
     from knowledge.chroma_store import chunk_document
 
-    # Save to temp file
+    filename = file.filename or ""
+
+    # --- validate ---
+    err = validate_upload(filename, file.size or 0, file.content_type or "",
+                         category="knowledge")
+    if err:
+        raise HTTPException(status_code=400, detail=err)
+
     content = await file.read()
+    ext = Path(filename).suffix.lower() if filename else ""
     text = ""
 
-    ext = Path(file.filename).suffix.lower() if file.filename else ""
-
-    if ext == '.pdf':
-        # Parse PDF
-        import fitz
-        import io
-        doc = fitz.open(stream=content, filetype="pdf")
-        text = ""
-        for page in doc:
-            text += page.get_text("text") + "\n"
-        doc.close()
-
-    elif ext in ('.txt', '.md'):
-        text = content.decode('utf-8', errors='replace')
-
-    else:
-        return {"error": f"不支持的文件格式: {ext}"}
+    # --- parse based on extension, all wrapped in try/except ---
+    try:
+        if ext == '.pdf':
+            text = _safe_parse_pdf_bytes(content, filename)
+        elif ext in ('.txt', '.md', '.markdown'):
+            text = content.decode('utf-8', errors='replace')
+        else:
+            return {"error": f"不支持的文件格式: {ext}"}
+    except Exception as e:
+        return {"error": f"文档解析失败: {str(e)}"}
 
     if not text.strip():
         return {"error": "文档内容为空"}
@@ -519,8 +511,8 @@ async def upload_knowledge_document(
 
     metadatas = [
         {
-            "title": file.filename,
-            "source": file.filename,
+            "title": filename,
+            "source": filename,
             "chunk_index": i,
             "chunk_total": len(chunks),
         }
@@ -538,6 +530,38 @@ async def upload_knowledge_document(
         "chunks_added": len(chunks),
         "ids": ids,
     }
+
+
+def _safe_parse_pdf_bytes(content: bytes, filename: str) -> str:
+    """Parse PDF bytes with fitz, falling back to pdfplumber on any error."""
+    import io
+
+    # Try fitz first
+    try:
+        import fitz
+        doc = fitz.open(stream=content, filetype="pdf")
+        text_parts = []
+        for page in doc:
+            text_parts.append(page.get_text("text") or "")
+        doc.close()
+        text = "\n".join(text_parts)
+        if text.strip():
+            return text
+    except Exception as e:
+        print(f"[Knowledge] fitz PDF parse failed: {e}, trying pdfplumber fallback")
+
+    # Fallback: pdfplumber
+    try:
+        import pdfplumber
+        with pdfplumber.open(io.BytesIO(content)) as pdf:
+            text_parts = []
+            for page in pdf.pages:
+                t = page.extract_text()
+                if t:
+                    text_parts.append(t)
+            return "\n".join(text_parts)
+    except Exception as e:
+        raise RuntimeError(f"PDF解析失败(fitz+pdfplumber均不可用): {e}")
 
 
 @app.delete("/api/knowledge/{collection_name}/{doc_id}")
@@ -622,6 +646,8 @@ async def get_settings():
             "maxTokens": config.llm.max_tokens,
             "temperature": config.llm.temperature,
             "baseUrl": config.llm.base_url,
+            "mode": config.llm.mode,
+            "proxyPort": config.llm.proxy_port,
         },
         "embedding": {
             "provider": config.embedding.provider,
@@ -638,9 +664,7 @@ class UpdateSettingsRequest(BaseModel):
 @app.put("/api/settings")
 async def update_settings(request: UpdateSettingsRequest):
     if request.llm:
-        for key, value in request.llm.items():
-            if hasattr(config.llm, key):
-                setattr(config.llm, key, value)
+        config.llm.update_from_dict(request.llm)
     if request.embedding:
         for key, value in request.embedding.items():
             if hasattr(config.embedding, key):

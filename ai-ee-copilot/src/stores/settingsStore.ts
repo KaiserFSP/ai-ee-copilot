@@ -21,6 +21,8 @@ const defaultSettings: AppSettings = {
     baseUrl: null,
     maxTokens: 8192,
     temperature: 0.3,
+    mode: 'normal',
+    proxyPort: 15721,
   },
   embedding: {
     provider: 'openai',

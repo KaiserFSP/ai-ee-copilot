@@ -41,7 +41,10 @@ export const apiService = {
       body: formData,
     })
 
-    if (!res.ok) throw new Error(`上传失败: ${res.statusText}`)
+    if (!res.ok) {
+      const detail = await _extractErrorDetail(res)
+      throw new Error(detail)
+    }
     return res.json()
   },
 
@@ -228,7 +231,10 @@ export const apiService = {
       method: 'POST',
       body: formData,
     })
-    if (!res.ok) throw new Error('上传知识文档失败')
+    if (!res.ok) {
+      const detail = await _extractErrorDetail(res)
+      throw new Error(detail)
+    }
     return res.json()
   },
 
@@ -265,4 +271,21 @@ export const apiService = {
     })
     if (!res.ok) throw new Error('删除会话失败')
   },
+}
+
+// ============================================================
+// Helpers
+// ============================================================
+
+async function _extractErrorDetail(res: Response): Promise<string> {
+  try {
+    const body = await res.json()
+    // FastAPI returns {"detail": "..."} for HTTPException
+    if (body.detail) return body.detail
+    // Our own error returns {"error": "..."}
+    if (body.error) return body.error
+    return `${res.status} ${res.statusText}`
+  } catch {
+    return `${res.status} ${res.statusText}`
+  }
 }

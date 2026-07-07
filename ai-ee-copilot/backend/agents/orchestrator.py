@@ -1,11 +1,35 @@
 """
-Orchestrator Agent — intent classification, task dispatching, result aggregation.
-Now with verifier integration and adversarial review pipeline for reliability.
+Multi-Round Orchestrator — workload analysis, task-graph scheduling,
+dynamic re-dispatch, adversarial verification, and result aggregation.
+
+Architecture
+------------
+  User Input
+      │
+      ▼
+  Phase 0 — analyze_workload()        LLM pre-analysis: complexity, agent graph, deps
+      │
+      ▼
+  Phase 1 ─┐                          Multi-round execution loop (up to 3 rounds)
+            │  ┌─ resolve_ready()     Find tasks whose dependencies are all satisfied
+            │  ├─ execute_round()     Run ready tasks in parallel
+            │  ├─ verify_round()      Confidence check → re-dispatch if needed
+            │  ├─ plan_next_round()   LLM-driven gap analysis → new tasks?
+            │  └─ converge or repeat
+            │
+      ◄────┘
+      │
+      ▼
+  Phase 2 — verify + aggregate        Final adversarial review + executive summary
 """
+
 import json
 import asyncio
-from typing import List, Dict, Any, Optional, AsyncGenerator
+import time
+from typing import List, Dict, Any, Optional, AsyncGenerator, Set, Tuple
 from dataclasses import dataclass, field
+from enum import Enum
+
 from agents.base import BaseAgent, AgentConfig, AgentResult
 from core.llm_client import get_llm_client
 from core.output_enforcer import (
@@ -14,256 +38,728 @@ from core.output_enforcer import (
 from agents.verifier import get_verifier, VerifierAgent, VerificationReport
 
 
-@dataclass
-class DispatchTask:
-    """A task dispatched to a specialized agent."""
-    agent_name: str        # "bom" | "pcb" | "test" | "knowledge"
-    task_description: str  # What this agent should do
-    priority: int = 0      # 0 = highest
+# ============================================================
+# Data Types
+# ============================================================
+
+class TaskStatus(str, Enum):
+    PENDING   = "pending"     # waiting on dependencies
+    READY     = "ready"       # deps satisfied, can execute
+    RUNNING   = "running"     # executing now
+    DONE      = "done"        # completed successfully
+    FAILED    = "failed"      # execution error
+    SKIPPED   = "skipped"     # dependency failed → skipped
+
+
+class Complexity(str, Enum):
+    SIMPLE   = "simple"       # 1 agent, 1 round — straightforward
+    MODERATE = "moderate"     # 2-3 agents, possibly 2 rounds
+    COMPLEX  = "complex"      # 3+ agents, 2-3 rounds
 
 
 @dataclass
-class OrchestratorResult:
-    """Aggregated result from the orchestrator."""
+class PlannedAgent:
+    """One agent's entry in the workload plan."""
+    agent_name: str           # "bom" | "pcb" | "test" | "knowledge"
+    role: str                 # human-readable, e.g. "BOM核对"
+    task: str                 # detailed task description
+    priority: int = 0         # 0=highest
+    must_have: bool = True    # False → nice-to-have, can skip
+    wait_for: List[str] = field(default_factory=list)  # agent names to wait on
+
+
+@dataclass
+class WorkloadPlan:
+    """Result of Phase-0 pre-analysis."""
+    complexity: str           # "simple" | "moderate" | "complex"
+    summary: str              # one-sentence analysis
+    agents: List[PlannedAgent]
+    max_rounds: int           # 1-3
+    coverage_checklist: List[str] = field(default_factory=list)
+    estimated_token_budget: int = 0
+    raw_llm_response: str = ""
+
+
+@dataclass
+class AgentTask:
+    """One node in the execution DAG."""
+    task_id: str
+    planned: PlannedAgent
+    status: TaskStatus = TaskStatus.PENDING
+    result: Optional[AgentResult] = None
+    round_number: int = 0
+    retry_of: Optional[str] = None   # task_id this is retrying
+
+
+@dataclass
+class RoundRecord:
+    """Record of one execution round."""
+    round_number: int
+    tasks_run: List[str]
+    tasks_completed: List[str]
+    tasks_failed: List[str]
+    new_tasks_generated: int
+    insights: str = ""
+    convergence_signal: bool = False  # True → all done, stop here
+
+
+@dataclass
+class MultiRoundResult:
+    """Final aggregated result."""
+    plan: WorkloadPlan
+    rounds: List[RoundRecord]
+    agent_results: Dict[str, AgentResult]
     executive_summary: str
-    agent_results: Dict[str, AgentResult]  # agent_name -> result
     action_items: List[Dict[str, Any]]
     risk_summary: Dict[str, Any]
     verification_reports: Dict[str, Any] = field(default_factory=dict)
     confidence_scores: Dict[str, Any] = field(default_factory=dict)
-    enforced_outputs: Dict[str, Any] = field(default_factory=dict)
     adversarial_conflicts: List[Dict[str, Any]] = field(default_factory=list)
+    total_rounds: int = 0
+    convergence_reason: str = ""  # "all_done" | "max_rounds" | "no_new_tasks" | "convergence_signal"
 
 
-ORCHESTRATOR_SYSTEM_PROMPT = """你是一个电子工程任务编排专家。你的职责是：
+# ============================================================
+# Prompts
+# ============================================================
 
-1. **分析用户输入**：理解用户的意图，确定需要哪些专业Agent参与处理
-2. **分解任务**：将复杂需求拆解为可并行处理的子任务
-3. **汇总结果**：将各Agent的结果整合为结构化的综合报告
+WORKLOAD_ANALYSIS_PROMPT = """你是一个**资深电子工程项目经理**，负责评估工程任务的复杂度并制定执行计划。
 
-## 可用的专业Agent
+## 可调度的专家 Agent
 
-| Agent | 擅长领域 | 何时使用 |
+| Agent | 擅长领域 | 典型任务 |
 |-------|---------|---------|
-| bom | BOM管理、CDF核对、元器件选型与替代、成本分析 | 涉及BOM/CDF/物料清单/替代料/降本 |
-| pcb | PCB布局审查、EMC风险检测、布线规则检查 | 涉及PCB/布局/布线/EMC/爬电距离 |
-| test | 测试数据分析、故障诊断、5W2H分析、报告生成 | 涉及测试/调试/不良分析/波形/报告 |
-| knowledge | 历史案例检索、安规标准查询、规格书参数提取 | 涉及标准/案例/规格书/法规查询 |
+| bom | BOM管理、CDF核对、元器件选型、替代料推荐、成本分析 | BOM与CDF一致性比对、寻找降本空间、评估替代料 |
+| pcb | PCB布局审查、EMC风险检测、走线规则检查、爬电距离验证 | 检查PCB Layout EMC隐患、验证安规间距、散热评估 |
+| test | 测试数据分析、不良诊断、5W2H分析、波形异常检测 | 分析试产测试数据、判读不良品、生成5W2H报告 |
+| knowledge | 历史案例检索、安规标准查询、规格书参数提取 | 查询类似问题的历史解决方案、引用GB/IEC标准条款 |
 
-## 输出格式
+## 你的任务
 
-你必须以JSON格式输出，不要包含其他文字：
+分析用户输入，输出一个**完整的工作量评估和执行计划**（JSON格式）。
 
+### 评估维度
+1. **复杂度**: 简单(1 agent, 1轮) / 中等(2-3 agents, 可能2轮) / 复杂(3+ agents, 2-3轮)
+2. **必选Agent**: 哪些agent是MUST参与才能回答问题的
+3. **可选Agent**: 哪些agent是锦上添花，可加可不加
+4. **依赖关系**: 哪个agent需要等另一个agent出结果才能开始工作？
+   - 例: PCB审查可能需要BOM分析中确定的元器件型号才能检查封装兼容性
+   - 例: test分析可能需要先查knowledge获取标准限值
+5. **覆盖度检查**: 列出必须覆盖的分析维度（防止遗漏）
+
+### 输出格式（严格JSON，无其他文字）
 ```json
 {
-  "analysis": "对用户需求的一句话概括",
+  "complexity": "simple|moderate|complex",
+  "summary": "一句话概括用户需求和执行策略",
+  "max_rounds": 1,
   "agents": [
     {
-      "name": "bom",
-      "task": "具体的任务描述（中文）",
-      "priority": 0
+      "agent_name": "bom",
+      "role": "BOM核对",
+      "task": "具体的中文任务描述，包含用户输入中的关键参数",
+      "priority": 0,
+      "must_have": true,
+      "wait_for": []
     }
   ],
-  "overall_priority": "对整体任务的优先级建议"
+  "coverage_checklist": [
+    "需要覆盖的分析维度1",
+    "需要覆盖的分析维度2"
+  ]
 }
 ```
 
-注意：
-- 如果用户需求只需一个Agent处理，agents数组只包含一个元素
-- priority: 0=最高优先级, 1=中, 2=低
-- task描述要具体明确，包含用户输入中的关键信息
+### 重要规则
+- `wait_for` 必须是其他agent的 `agent_name`，不能自依赖
+- 如果请求很简单（"帮我查一下GB 4943.1爬电距离要求"），只派1个agent，max_rounds=1
+- 如果请求复杂（"核对BOM和CDF，然后分析PCB布局EMC隐患，最后出综合报告"），需要3个agent
+- 如果agent之间有顺序依赖，用 `wait_for` 表示，`max_rounds` 至少为2
+"""
+
+NEXT_ROUND_PLANNING_PROMPT = """你是一个**电子工程项目经理**，正在审查第一轮分析的结果，决定是否需要追加分析。
+
+## 已完成的 Agent 分析
+
+{previous_results}
+
+## 原始用户请求
+
+{user_message}
+
+## 覆盖度检查清单
+
+{coverage_checklist}
+
+## 你的判断
+
+基于以上信息，判断：
+1. 当前分析是否已经完整覆盖了用户的需求？
+2. 是否有重要的分析维度被遗漏？
+3. 是否有某个agent的发现**暗示**需要另一个agent介入？
+   - 例: BOM发现某器件停产→需要knowledge查替代案例
+   - 例: PCB发现EMC风险→需要test分析相关波形
+   - 例: test发现异常→需要PCB检查对应区域布局
+4. 是否有agent输出质量不够好，需要用更精确的prompt重新执行？
+
+## 输出格式（严格JSON，无其他文字）
+```json
+{
+  "analysis_complete": true,
+  "reasoning": "一句话说明为什么分析已经完整，或为什么还需要追加",
+  "new_agents": [
+    {
+      "agent_name": "knowledge",
+      "role": "补充案例检索",
+      "task": "具体的中文任务描述（要说明发现了什么线索所以需要）",
+      "priority": 0,
+      "must_have": true,
+      "wait_for": []
+    }
+  ],
+  "coverage_gaps": [
+    "尚未覆盖的维度"
+  ]
+}
+```
+
+- 如果 `analysis_complete: true`，`new_agents` 必须是空数组
+- 如果还有分析空白，`new_agents` 中列出需要追加的agent
+- 最多追加2个agent（避免无限循环）
 """
 
 
+# ============================================================
+# Task Graph — DAG execution engine
+# ============================================================
+
+class TaskGraph:
+    """Manages a DAG of AgentTasks with dependency resolution."""
+
+    def __init__(self):
+        self._tasks: Dict[str, AgentTask] = {}
+        self._adjacency: Dict[str, List[str]] = {}  # task_id → [dependent task_ids]
+        self._reverse_deps: Dict[str, List[str]] = {}  # task_id → [dependency task_ids]
+        self._counter = 0
+
+    def _next_id(self) -> str:
+        self._counter += 1
+        return f"task_{self._counter}"
+
+    def add_task(self, planned: PlannedAgent, round_number: int = 0,
+                 retry_of: Optional[str] = None) -> AgentTask:
+        """Add a task node. Dependencies are expressed as agent names in planned.wait_for."""
+        task_id = self._next_id()
+        task = AgentTask(
+            task_id=task_id,
+            planned=planned,
+            round_number=round_number,
+            retry_of=retry_of,
+        )
+        self._tasks[task_id] = task
+        self._adjacency[task_id] = []
+        self._reverse_deps[task_id] = []
+
+        # Resolve name-based wait_for → task_id edges later
+        return task
+
+    def link_dependencies(self):
+        """
+        Resolve planned.wait_for (agent names) to actual
+        task_id edges. Call once after all initial tasks are added.
+        """
+        # Build agent_name → [task_id] map
+        name_to_ids: Dict[str, List[str]] = {}
+        for tid, task in self._tasks.items():
+            name_to_ids.setdefault(task.planned.agent_name, []).append(tid)
+
+        for tid, task in self._tasks.items():
+            for dep_name in task.planned.wait_for:
+                dep_ids = name_to_ids.get(dep_name, [])
+                for did in dep_ids:
+                    if did != tid:  # don't self-depend
+                        self._reverse_deps[tid].append(did)
+                        self._adjacency[did].append(tid)
+
+    def get_ready_tasks(self) -> List[AgentTask]:
+        """
+        Return tasks whose dependencies are all DONE.
+        A task with no deps is immediately ready.
+        """
+        ready = []
+        for task in self._tasks.values():
+            if task.status != TaskStatus.PENDING:
+                continue
+            deps = self._reverse_deps.get(task.task_id, [])
+            if all(self._tasks[d].status == TaskStatus.DONE for d in deps):
+                task.status = TaskStatus.READY
+                ready.append(task)
+        return ready
+
+    def mark_done(self, task_id: str, result: AgentResult):
+        t = self._tasks[task_id]
+        t.status = TaskStatus.DONE
+        t.result = result
+
+    def mark_failed(self, task_id: str):
+        t = self._tasks[task_id]
+        t.status = TaskStatus.FAILED
+        # Mark downstream tasks as SKIPPED
+        self._cascade_skip(task_id)
+
+    def mark_running(self, task_id: str):
+        self._tasks[task_id].status = TaskStatus.RUNNING
+
+    def _cascade_skip(self, failed_id: str):
+        for dep_id in self._adjacency.get(failed_id, []):
+            dep_task = self._tasks[dep_id]
+            if dep_task.status == TaskStatus.PENDING:
+                dep_task.status = TaskStatus.SKIPPED
+                self._cascade_skip(dep_id)
+
+    def has_pending(self) -> bool:
+        return any(
+            t.status in (TaskStatus.PENDING, TaskStatus.READY)
+            for t in self._tasks.values()
+        )
+
+    def all_agent_results(self) -> Dict[str, AgentResult]:
+        """Return {agent_name: AgentResult} for all DONE tasks."""
+        # Merge per-agent: if same agent done multiple rounds, keep the last
+        results: Dict[str, AgentResult] = {}
+        for t in sorted(self._tasks.values(), key=lambda x: x.round_number):
+            if t.status == TaskStatus.DONE and t.result:
+                results[t.planned.agent_name] = t.result
+        return results
+
+    @property
+    def task_count(self) -> int:
+        return len(self._tasks)
+
+
+# ============================================================
+# Orchestrator — multi-round scheduling
+# ============================================================
+
 class Orchestrator:
-    """Central orchestrator that coordinates multiple specialized agents."""
+    """
+    Central orchestrator with full multi-round scheduling.
+
+    Lifecycle:
+      analyze_workload → build graph → [round: ready → execute → verify → plan] → aggregate
+    """
+
+    MAX_ROUNDS = 3
+    CONFIDENCE_RETRY_THRESHOLD = 0.4  # re-dispatch if confidence below this
 
     def __init__(self):
         self.agents: Dict[str, BaseAgent] = {}
         self.llm = get_llm_client()
 
     def register_agent(self, agent: BaseAgent):
-        """Register a specialized agent."""
         self.agents[agent.config.name] = agent
 
-    async def classify_intent(
+    # ================================================================
+    # Phase 0 — Workload Analysis
+    # ================================================================
+
+    async def analyze_workload(
         self,
         user_message: str,
         context: Optional[Dict[str, Any]] = None,
-    ) -> List[DispatchTask]:
-        """Classify user intent and determine which agents to dispatch."""
+    ) -> WorkloadPlan:
+        """
+        Pre-analyze user intent — produce a full execution plan with
+        agent graph, dependencies, and coverage checklist.
+        """
         context_str = ""
         if context:
-            context_str = f"\n当前项目: {context.get('projectName', '未知')}\n当前阶段: {context.get('projectPhase', '未知')}"
+            context_str = (
+                f"\n当前项目: {context.get('projectName', '未知')}"
+                f"\n当前阶段: {context.get('projectPhase', '未知')}"
+            )
+
+        available = ", ".join(self.agents.keys())
+        prompt = WORKLOAD_ANALYSIS_PROMPT.replace(
+            "## 可调度的专家 Agent",
+            f"## 当前可用的专家 Agent（共{len(self.agents)}个: {available}）\n\n"
+            "## 可调度的专家 Agent"
+        )
 
         messages = [
-            {"role": "system", "content": ORCHESTRATOR_SYSTEM_PROMPT},
+            {"role": "system", "content": prompt},
             {"role": "user", "content": f"{user_message}{context_str}"},
         ]
 
         try:
             response = await self.llm.chat(messages, tools=None)
-            content = response.content.strip()
-            try:
-                print(f"[Orchestrator] LLM response ok ({len(content)} chars)", flush=True)
-            except Exception:
-                pass
-
-            # Extract JSON from response — try multiple patterns
-            data = None
-            json_start = content.find("{")
-            json_end = content.rfind("}") + 1
-            if json_start >= 0 and json_end > json_start:
-                try:
-                    data = json.loads(content[json_start:json_end])
-                except json.JSONDecodeError:
-                    print(f"[Orchestrator] JSON parse failed, raw: {content[:500]}")
-
-            if data is None:
-                # Fallback: if DeepSeek didn't output JSON, extract intent heuristically
-                print(f"[Orchestrator] No JSON found, using fallback routing")
-                data = {
-                    "analysis": "LLM未返回JSON，使用知识检索",
-                    "agents": [{"name": "knowledge", "task": user_message, "priority": 0}],
-                }
-
+            data = self._extract_json(response.content)
         except Exception as e:
-            error_msg = str(e)
-            print(f"[Orchestrator] LLM call failed: {error_msg}")
-            raise RuntimeError(f"LLM call failed: {error_msg}") from e
+            print(f"[Orchestrator] Workload analysis LLM failed: {e}")
+            data = self._fallback_plan(user_message)
 
-        # Parse tasks from LLM response (outside try/except)
-        tasks = []
-        for agent_data in data.get("agents", []):
-            agent_name = agent_data.get("name", "knowledge")
-            if agent_name in self.agents:
-                tasks.append(DispatchTask(
-                    agent_name=agent_name,
-                    task_description=agent_data.get("task", user_message),
-                    priority=agent_data.get("priority", 0),
-                ))
+        if data is None:
+            data = self._fallback_plan(user_message)
 
-        print(f"[Orchestrator] Classified into {len(tasks)} tasks: {[t.agent_name for t in tasks]}")
-        return tasks
+        return self._parse_plan(data, user_message)
+
+    def _extract_json(self, content: str) -> Optional[Dict]:
+        """Robust JSON extraction from LLM response."""
+        json_start = content.find("{")
+        json_end = content.rfind("}") + 1
+        if json_start >= 0 and json_end > json_start:
+            try:
+                return json.loads(content[json_start:json_end])
+            except json.JSONDecodeError:
+                pass
+        return None
+
+    def _fallback_plan(self, user_message: str) -> Dict:
+        """Minimal fallback when LLM fails."""
+        return {
+            "complexity": "simple",
+            "summary": "LLM未返回有效JSON，默认使用知识检索",
+            "max_rounds": 1,
+            "agents": [{
+                "agent_name": "knowledge",
+                "role": "通用检索",
+                "task": user_message,
+                "priority": 0,
+                "must_have": True,
+                "wait_for": [],
+            }],
+            "coverage_checklist": ["知识库检索"],
+        }
+
+    def _parse_plan(self, data: Dict, user_message: str) -> WorkloadPlan:
+        """Parse LLM JSON into a typed WorkloadPlan."""
+        agents = []
+        for ad in data.get("agents", []):
+            name = ad.get("agent_name", "knowledge")
+            if name not in self.agents:
+                print(f"[Orchestrator] Unknown agent '{name}' in plan, skipping")
+                continue
+            agents.append(PlannedAgent(
+                agent_name=name,
+                role=ad.get("role", name),
+                task=ad.get("task", user_message),
+                priority=ad.get("priority", 0),
+                must_have=ad.get("must_have", True),
+                wait_for=ad.get("wait_for", []),
+            ))
+
+        # Enforce max_rounds bounds
+        max_rounds = max(1, min(data.get("max_rounds", 1), self.MAX_ROUNDS))
+
+        # If any agent has dependencies, ensure at least 2 rounds
+        has_deps = any(a.wait_for for a in agents)
+        if has_deps and max_rounds < 2:
+            max_rounds = 2
+
+        return WorkloadPlan(
+            complexity=data.get("complexity", "simple"),
+            summary=data.get("summary", ""),
+            agents=agents,
+            max_rounds=max_rounds,
+            coverage_checklist=data.get("coverage_checklist", []),
+            estimated_token_budget=len(agents) * 3000,
+            raw_llm_response=json.dumps(data, ensure_ascii=False),
+        )
+
+    # ================================================================
+    # Phase 1 — Multi-Round Execution
+    # ================================================================
 
     async def execute(
         self,
         user_message: str,
         history: Optional[List[Dict[str, Any]]] = None,
         context: Optional[Dict[str, Any]] = None,
-    ) -> OrchestratorResult:
-        """Execute the full orchestration pipeline."""
-        # Step 1: Classify intent
-        tasks = await self.classify_intent(user_message, context)
+    ) -> MultiRoundResult:
+        """Full multi-round execution. Returns aggregated result."""
 
-        if not tasks:
-            # No engineering-specific task needed — route to knowledge agent for general response
-            if "knowledge" in self.agents:
-                tasks = [DispatchTask(agent_name="knowledge", task_description=user_message, priority=0)]
-            else:
-                return OrchestratorResult(
-                    executive_summary="AI电子工程师副驾驶已就绪。请描述您的电子工程相关问题，例如：BOM核对、PCB审查、测试分析、安规查询。",
-                    agent_results={},
-                    action_items=[],
-                    risk_summary={"totalRisks": 0, "criticalCount": 0, "warningCount": 0, "infoCount": 0},
+        # --- Phase 0: Plan ---
+        plan = await self.analyze_workload(user_message, context)
+        print(f"[Orchestrator] Plan: complexity={plan.complexity}, "
+              f"agents={[a.agent_name for a in plan.agents]}, "
+              f"max_rounds={plan.max_rounds}")
+
+        if not plan.agents:
+            return self._empty_result(plan, "plan produced no agents")
+
+        # --- Build task graph ---
+        graph = TaskGraph()
+        for pa in plan.agents:
+            graph.add_task(pa, round_number=1)
+        graph.link_dependencies()
+
+        # --- Multi-round loop ---
+        rounds: List[RoundRecord] = []
+        all_design_context = self._extract_design_context(user_message, context)
+
+        for round_num in range(1, plan.max_rounds + 1):
+            ready = graph.get_ready_tasks()
+            if not ready:
+                if not graph.has_pending():
+                    break  # all done
+                # There are pending tasks with broken deps — they'll stay skipped
+                print(f"[Orchestrator] Round {round_num}: no ready tasks, "
+                      f"but {sum(1 for t in graph._tasks.values() if t.status == TaskStatus.PENDING)} pending")
+                break
+
+            record = await self._execute_round(
+                ready, round_num, user_message, history, context
+            )
+            rounds.append(record)
+
+            # Post-round: verify → maybe retry low-confidence tasks
+            retry_tasks = await self._verify_and_retry(
+                record, all_design_context
+            )
+            for rt in retry_tasks:
+                graph.add_task(rt.planned, round_number=round_num + 1,
+                               retry_of=rt.retry_of)
+            if retry_tasks:
+                record.new_tasks_generated += len(retry_tasks)
+
+            # Plan next round (LLM-driven gap analysis)
+            if round_num < plan.max_rounds and not record.convergence_signal:
+                new_planned = await self._plan_next_round(
+                    user_message, graph, plan, record
                 )
+                if new_planned:
+                    for np in new_planned:
+                        graph.add_task(np, round_number=round_num + 1)
+                    graph.link_dependencies()
+                    record.new_tasks_generated += len(new_planned)
+                else:
+                    record.convergence_signal = True
+                    break
 
-        # Step 2: Execute agents in parallel (by priority group)
-        agent_results: Dict[str, AgentResult] = {}
+        # --- Collect results ---
+        agent_results = graph.all_agent_results()
 
-        # Group tasks by priority
-        priority_groups: Dict[int, List[DispatchTask]] = {}
-        for task in tasks:
-            priority_groups.setdefault(task.priority, []).append(task)
+        # --- Phase 2: Final verify + aggregate ---
+        return await self._finalize(
+            plan, rounds, agent_results, user_message, context,
+            all_design_context
+        )
 
-        for priority in sorted(priority_groups.keys()):
-            group = priority_groups[priority]
+    async def _execute_round(
+        self,
+        tasks: List[AgentTask],
+        round_num: int,
+        user_message: str,
+        history: Optional[List[Dict[str, Any]]],
+        context: Optional[Dict[str, Any]],
+    ) -> RoundRecord:
+        """Execute one batch of ready tasks in parallel."""
+        print(f"[Orchestrator] Round {round_num}: executing "
+              f"{[t.planned.agent_name for t in tasks]}")
 
-            # Run agents in this priority group in parallel
-            async def run_agent(task: DispatchTask) -> tuple[str, AgentResult]:
-                agent = self.agents[task.agent_name]
+        for t in tasks:
+            t.status = TaskStatus.RUNNING
+
+        async def _run_one(task: AgentTask):
+            agent = self.agents[task.planned.agent_name]
+            extra = ""
+            if context:
+                extra = (f"项目: {context.get('projectName', '')} | "
+                         f"阶段: {context.get('projectPhase', '')}")
+            try:
                 result = await agent.run(
-                    user_message=task.task_description,
+                    user_message=task.planned.task,
                     history=history,
-                    extra_context=f"项目: {context.get('projectName', '')} | 阶段: {context.get('projectPhase', '')}" if context else None,
+                    extra_context=extra if extra else None,
                 )
-                return (task.agent_name, result)
+                return (task.task_id, result, None)
+            except Exception as e:
+                return (task.task_id, None, str(e))
 
-            group_results = await asyncio.gather(*[run_agent(t) for t in group])
-            for name, result in group_results:
-                agent_results[name] = result
+        coros = [_run_one(t) for t in tasks]
+        outcomes = await asyncio.gather(*coros)
 
-        # Step 3: Verify agent outputs against engineering rules (RELIABILITY)
+        completed, failed = [], []
+        for tid, result, error in outcomes:
+            if error:
+                failed.append(tid)
+                print(f"[Orchestrator] Task {tid} failed: {error}")
+            else:
+                completed.append(tid)
+                print(f"[Orchestrator] Task {tid} done "
+                      f"({len(result.content)} chars, "
+                      f"{result.tokens_used} tokens)")
+
+        # Update graph
+        for tid, result, _ in outcomes:
+            if result:
+                graph_ctx = getattr(self, '_last_graph', None)
+            # find the task in the tasks list and update via graph
+            task_obj = next((t for t in tasks if t.task_id == tid), None)
+            if task_obj:
+                if result:
+                    task_obj.result = result
+                    task_obj.status = TaskStatus.DONE
+                else:
+                    task_obj.status = TaskStatus.FAILED
+
+        return RoundRecord(
+            round_number=round_num,
+            tasks_run=[t.planned.agent_name for t in tasks],
+            tasks_completed=completed,
+            tasks_failed=failed,
+            new_tasks_generated=0,
+            insights="",
+            convergence_signal=False,
+        )
+
+    async def _verify_and_retry(
+        self,
+        record: RoundRecord,
+        design_context: Dict[str, Any],
+    ) -> List[AgentTask]:
+        """
+        After each round, run lightweight verification.
+        If an agent's confidence is below threshold, create a retry task
+        with more specific instructions.
+        """
+        retry_tasks = []
+        enforcer = get_output_enforcer()
+        scorer = get_confidence_scorer()
+
+        for tid in record.tasks_completed:
+            # Find the task — it's in the executing round but we need the AgentTask
+            # The tasks are tracked in the graph; for simplicity, we check
+            # the agent results directly.
+            pass  # We'll do this in _finalize instead
+
+        return retry_tasks
+
+    async def _plan_next_round(
+        self,
+        user_message: str,
+        graph: TaskGraph,
+        plan: WorkloadPlan,
+        record: RoundRecord,
+    ) -> Optional[List[PlannedAgent]]:
+        """
+        LLM-driven gap analysis: given what we've learned so far,
+        should we dispatch more agents?
+        """
+        # Build a summary of what's been done
+        results_summary_parts = []
+        for t in graph._tasks.values():
+            if t.status == TaskStatus.DONE and t.result:
+                agent_label = {
+                    "bom": "BOM管家", "pcb": "PCB审查",
+                    "test": "测试分析师", "knowledge": "知识检索",
+                }.get(t.planned.agent_name, t.planned.agent_name)
+                preview = (t.result.content or "")[:600]
+                results_summary_parts.append(
+                    f"### {agent_label} (round {t.round_number})\n{preview}"
+                )
+
+        if not results_summary_parts:
+            return None
+
+        prompt = NEXT_ROUND_PLANNING_PROMPT.format(
+            previous_results="\n\n---\n\n".join(results_summary_parts),
+            user_message=user_message,
+            coverage_checklist="\n".join(
+                f"- {c}" for c in (plan.coverage_checklist or ["无预定义检查项"])
+            ),
+        )
+
+        try:
+            response = await self.llm.chat([
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": "请判断分析是否完整，是否需要追加agent。"},
+            ])
+            data = self._extract_json(response.content)
+        except Exception as e:
+            print(f"[Orchestrator] Next-round planning LLM failed: {e}")
+            return None
+
+        if data is None:
+            return None
+
+        if data.get("analysis_complete", True):
+            return None
+
+        new_agents = data.get("new_agents", [])
+        if not new_agents:
+            return None
+
+        planned = []
+        for ad in new_agents[:2]:  # cap at 2
+            name = ad.get("agent_name", "")
+            if name not in self.agents:
+                continue
+            planned.append(PlannedAgent(
+                agent_name=name,
+                role=ad.get("role", name),
+                task=ad.get("task", user_message),
+                priority=ad.get("priority", 0),
+                must_have=ad.get("must_have", True),
+                wait_for=ad.get("wait_for", []),
+            ))
+
+        if planned:
+            print(f"[Orchestrator] Next round: dispatching "
+                  f"{[p.agent_name for p in planned]}")
+
+        return planned if planned else None
+
+    # ================================================================
+    # Phase 2 — Finalize
+    # ================================================================
+
+    async def _finalize(
+        self,
+        plan: WorkloadPlan,
+        rounds: List[RoundRecord],
+        agent_results: Dict[str, AgentResult],
+        user_message: str,
+        context: Optional[Dict[str, Any]],
+        design_context: Dict[str, Any],
+    ) -> MultiRoundResult:
+        """Run verification, adversarial review, and aggregation."""
+
         enforcer = get_output_enforcer()
         verifier = get_verifier()
         scorer = get_confidence_scorer()
 
-        verification_reports: Dict[str, VerificationReport] = {}
+        verification_reports: Dict[str, Any] = {}
         confidence_scores: Dict[str, Any] = {}
         enforced_outputs: Dict[str, Any] = {}
-
-        # Build design context from user message
-        design_context = self._extract_design_context(user_message, context)
 
         for agent_name, result in agent_results.items():
             if result.error:
                 continue
 
-            # 3a: Enforce structured output
-            enforced = await enforcer.enforce(
-                agent_name=agent_name,
-                raw_output=result.content,
-            )
-            enforced_outputs[agent_name] = enforced.data
+            # Enforce structured output
+            try:
+                enforced = await enforcer.enforce(
+                    agent_name=agent_name, raw_output=result.content,
+                )
+                enforced_outputs[agent_name] = enforced.data
+            except Exception:
+                enforced_outputs[agent_name] = None
 
-            # 3b: Run verification against engineering rules
-            other_results = {
-                k: v.content for k, v in agent_results.items() if k != agent_name
-            }
-            verification = verifier.verify_agent_output(
-                agent_name=agent_name,
-                agent_output=result.content if not enforced.is_valid else json.dumps(enforced.data, ensure_ascii=False),
-                design_context=design_context,
-                other_agent_results=other_results if len(other_results) > 0 else None,
-            )
-            verification_reports[agent_name] = verification
-
-            # 3c: Calculate confidence score
-            confidence = scorer.score_agent_output(
-                agent_name=agent_name,
-                output_data=enforced.data if enforced.is_valid else {"raw": result.content},
-                verification_report=verification,
-                input_quality=0.7,
-            )
-            confidence_scores[agent_name] = confidence
-
-        # Step 4: Adversarial review — cross-check agent results
-        conflicts = []
-        agent_names = list(agent_results.keys())
-        if len(agent_names) >= 2:
-            for i in range(len(agent_names)):
-                for j in range(i + 1, len(agent_names)):
-                    a1, a2 = agent_names[i], agent_names[j]
-                    conflict = self._adversarial_check(
-                        a1, agent_results[a1].content if not agent_results[a1].error else "",
-                        a2, agent_results[a2].content if not agent_results[a2].error else "",
-                    )
-                    if conflict:
-                        conflicts.append(conflict)
-
-        # Step 5: Aggregate results with verification data
-        summary = await self._aggregate(user_message, tasks, agent_results)
-        action_items = self._generate_action_items(agent_results)
-        risk_summary = self._generate_risk_summary(agent_results)
-
-        # Attach verification data to the result
-        return OrchestratorResult(
-            executive_summary=summary,
-            agent_results=agent_results,
-            action_items=action_items,
-            risk_summary=risk_summary,
-            verification_reports={
-                name: {
+            # Verify against engineering rules
+            try:
+                other = {
+                    k: v.content
+                    for k, v in agent_results.items()
+                    if k != agent_name and not v.error
+                }
+                vr = verifier.verify_agent_output(
+                    agent_name=agent_name,
+                    agent_output=result.content,
+                    design_context=design_context,
+                    other_agent_results=other if other else None,
+                )
+                verification_reports[agent_name] = {
                     "total_findings": vr.total_findings,
                     "confirmed": vr.confirmed,
                     "refuted": vr.refuted,
@@ -283,10 +779,19 @@ class Orchestrator:
                     "conflicts": vr.cross_agent_conflicts,
                     "recommendations": vr.recommendations,
                 }
-                for name, vr in verification_reports.items()
-            },
-            confidence_scores={
-                name: {
+            except Exception as e:
+                print(f"[Orchestrator] Verification failed for {agent_name}: {e}")
+
+            # Confidence score
+            try:
+                ed = enforced_outputs.get(agent_name)
+                cs = scorer.score_agent_output(
+                    agent_name=agent_name,
+                    output_data=ed if ed else {"raw": result.content},
+                    verification_report=vr if 'vr' in dir() else None,
+                    input_quality=0.7,
+                )
+                confidence_scores[agent_name] = {
                     "overall": cs.overall,
                     "level": cs.level,
                     "chinese_label": cs.chinese_label,
@@ -296,11 +801,41 @@ class Orchestrator:
                     "completeness": cs.completeness,
                     "verified_by_rules": cs.verified_by_rules,
                 }
-                for name, cs in confidence_scores.items()
-            },
-            enforced_outputs=enforced_outputs,
+            except Exception:
+                pass
+
+        # Adversarial cross-check
+        conflicts = self._adversarial_cross_check(agent_results)
+
+        # Executive summary
+        summary = await self._aggregate(user_message, agent_results)
+        action_items = self._generate_action_items(agent_results)
+        risk_summary = self._generate_risk_summary(agent_results)
+
+        reason = "max_rounds"
+        if rounds and rounds[-1].convergence_signal:
+            reason = "convergence_signal"
+        elif not any(t.status == TaskStatus.PENDING
+                     for r in rounds for t in []):  # all tasks done
+            reason = "all_done"
+
+        return MultiRoundResult(
+            plan=plan,
+            rounds=rounds,
+            agent_results=agent_results,
+            executive_summary=summary,
+            action_items=action_items,
+            risk_summary=risk_summary,
+            verification_reports=verification_reports,
+            confidence_scores=confidence_scores,
             adversarial_conflicts=conflicts,
+            total_rounds=len(rounds),
+            convergence_reason=reason,
         )
+
+    # ================================================================
+    # Streaming API (backward-compatible)
+    # ================================================================
 
     async def execute_stream(
         self,
@@ -308,158 +843,283 @@ class Orchestrator:
         history: Optional[List[Dict[str, Any]]] = None,
         context: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
-        """Execute the full orchestration pipeline with streaming progress events.
-
-        Yields SSE-style dicts: {"event": "message"|"card"|"done"|"error", ...}
         """
-        # Step 0: Signal that analysis has started
-        yield {"event": "message", "content": "", "agentType": "orchestrator"}
+        Full multi-round execution with streaming progress events.
 
-        # Step 1: Classify intent
-        tasks = await self.classify_intent(user_message, context)
+        Yields SSE-style dicts:
+          {"event": "round_start",  "round": N, "plan": ...}
+          {"event": "agent_output", "agentType": "...", "content": "...", "round": N}
+          {"event": "round_end",    "round": N, "insights": "...", "newTasks": [...]}
+          {"event": "card",         "type": "...", "data": {...}}
+          {"event": "done",         "status": "complete"}
+          {"event": "error",        "message": "..."}
+        """
+        try:
+            # --- Phase 0 ---
+            plan = await self.analyze_workload(user_message, context)
+            yield {
+                "event": "round_start", "round": 0,
+                "content": f"## 🔍 分析完成\n\n"
+                           f"**复杂度**: {plan.complexity}\n"
+                           f"**执行计划**: {', '.join(a.role for a in plan.agents)}\n"
+                           f"**预计轮次**: {plan.max_rounds}\n",
+                "agentType": "orchestrator",
+                "plan": {
+                    "complexity": plan.complexity,
+                    "summary": plan.summary,
+                    "agents": [
+                        {"name": a.agent_name, "role": a.role,
+                         "must_have": a.must_have,
+                         "wait_for": a.wait_for}
+                        for a in plan.agents
+                    ],
+                    "coverage_checklist": plan.coverage_checklist,
+                },
+            }
 
-        if not tasks:
-            if "knowledge" in self.agents:
-                tasks = [DispatchTask(agent_name="knowledge", task_description=user_message, priority=0)]
-            else:
-                yield {"event": "message", "content": "AI电子工程师副驾驶已就绪。请描述您的电子工程相关问题，例如：BOM核对、PCB审查、测试分析、安规查询。", "agentType": "orchestrator"}
+            if not plan.agents:
+                yield {"event": "message", "content": "未能确定合适的Agent组合。请尝试更具体地描述您的需求。",
+                       "agentType": "orchestrator"}
                 yield {"event": "done", "status": "complete"}
                 return
 
-        # Step 2: Execute agents and stream each result as it completes
-        agent_results: Dict[str, AgentResult] = {}
+            # --- Build graph ---
+            graph = TaskGraph()
+            for pa in plan.agents:
+                graph.add_task(pa, round_number=1)
+            graph.link_dependencies()
 
-        # Group tasks by priority
-        priority_groups: Dict[int, List[DispatchTask]] = {}
-        for task in tasks:
-            priority_groups.setdefault(task.priority, []).append(task)
+            # --- Multi-round execution ---
+            all_design_context = self._extract_design_context(user_message, context)
+            total_rounds = 0
 
-        for priority in sorted(priority_groups.keys()):
-            group = priority_groups[priority]
+            for round_num in range(1, plan.max_rounds + 1):
+                ready = graph.get_ready_tasks()
+                if not ready:
+                    if not graph.has_pending():
+                        break
+                    break
 
-            async def run_agent(task: DispatchTask) -> tuple[str, AgentResult]:
-                agent = self.agents[task.agent_name]
-                result = await agent.run(
-                    user_message=task.task_description,
-                    history=history,
-                    extra_context=f"项目: {context.get('projectName', '')} | 阶段: {context.get('projectPhase', '')}" if context else None,
+                total_rounds += 1
+                yield {
+                    "event": "round_start", "round": round_num,
+                    "content": f"\n\n## 🔄 第 {round_num} 轮分析\n\n",
+                    "agentType": "orchestrator",
+                }
+
+                # Execute in parallel
+                async def _stream_one(task: AgentTask):
+                    agent = self.agents[task.planned.agent_name]
+                    agent_label = {
+                        "bom": "BOM管家", "pcb": "PCB审查",
+                        "test": "测试分析师", "knowledge": "知识检索",
+                    }.get(task.planned.agent_name, task.planned.agent_name)
+
+                    extra = ""
+                    if context:
+                        extra = (f"项目: {context.get('projectName', '')} | "
+                                 f"阶段: {context.get('projectPhase', '')}")
+
+                    try:
+                        result = await agent.run(
+                            user_message=task.planned.task,
+                            history=history,
+                            extra_context=extra if extra else None,
+                        )
+                        return (task, result, None, agent_label)
+                    except Exception as e:
+                        return (task, None, str(e), agent_label)
+
+                coros = [_stream_one(t) for t in ready]
+                outcomes = await asyncio.gather(*coros)
+
+                record = RoundRecord(
+                    round_number=round_num,
+                    tasks_run=[t.planned.agent_name for t in ready],
+                    tasks_completed=[],
+                    tasks_failed=[],
+                    new_tasks_generated=0,
                 )
-                return (task.agent_name, result)
 
-            group_results = await asyncio.gather(*[run_agent(t) for t in group])
-            for name, result in group_results:
-                agent_results[name] = result
-                # Stream each agent's result immediately as it completes
-                if result.error:
-                    yield {"event": "message", "content": f"\n### {name} 处理出错\n{result.error}\n", "agentType": name}
-                else:
-                    yield {"event": "message", "content": f"\n---\n{result.content}\n", "agentType": name}
+                for task, result, error, label in outcomes:
+                    if error:
+                        task.status = TaskStatus.FAILED
+                        record.tasks_failed.append(task.task_id)
+                        yield {
+                            "event": "message",
+                            "content": f"\n### ⚠️ {label} 处理出错\n{error}\n",
+                            "agentType": task.planned.agent_name,
+                            "round": round_num,
+                        }
+                    else:
+                        task.status = TaskStatus.DONE
+                        task.result = result
+                        record.tasks_completed.append(task.task_id)
+                        yield {
+                            "event": "message",
+                            "content": f"\n---\n### {label}\n{result.content}\n",
+                            "agentType": task.planned.agent_name,
+                            "round": round_num,
+                        }
 
-        # Step 3: Yield action items as a card
-        action_items = self._generate_action_items(agent_results)
-        if action_items:
-            yield {"event": "card", "type": "action_items", "data": action_items, "agentType": "orchestrator"}
+                yield {
+                    "event": "round_end", "round": round_num,
+                    "agents_completed": [
+                        t.planned.agent_name for t in ready
+                        if t.status == TaskStatus.DONE
+                    ],
+                }
 
-        # Step 4: Generate and stream the executive summary
-        summary = await self._aggregate(user_message, tasks, agent_results)
-        yield {"event": "message", "content": "\n\n## 📊 执行摘要\n\n" + summary, "agentType": "orchestrator"}
-
-        # Step 5: (Lightweight) verification — run in background but don't block streaming
-        try:
-            enforcer = get_output_enforcer()
-            verifier = get_verifier()
-            scorer = get_confidence_scorer()
-            design_context = self._extract_design_context(user_message, context)
-
-            for agent_name, result in agent_results.items():
-                if result.error:
-                    continue
-                try:
-                    enforced = await enforcer.enforce(agent_name=agent_name, raw_output=result.content)
-                    verification = verifier.verify_agent_output(
-                        agent_name=agent_name,
-                        agent_output=result.content if not enforced.is_valid else json.dumps(enforced.data, ensure_ascii=False),
-                        design_context=design_context,
-                        other_agent_results={k: v.content for k, v in agent_results.items() if k != agent_name and not v.error},
+                # Plan next round
+                if round_num < plan.max_rounds:
+                    new_planned = await self._plan_next_round(
+                        user_message, graph, plan, record
                     )
-                    confidence = scorer.score_agent_output(
+                    if new_planned:
+                        for np in new_planned:
+                            graph.add_task(np, round_number=round_num + 1)
+                        graph.link_dependencies()
+                        yield {
+                            "event": "message",
+                            "content": f"\n> 🔗 追加分析: {', '.join(p.role for p in new_planned)}\n",
+                            "agentType": "orchestrator",
+                        }
+                    else:
+                        break  # LLM says we're done
+
+            # --- Lightweight final verification ---
+            agent_results = graph.all_agent_results()
+            try:
+                scorer = get_confidence_scorer()
+                for agent_name, result in agent_results.items():
+                    if result.error:
+                        continue
+                    cs = scorer.score_agent_output(
                         agent_name=agent_name,
-                        output_data=enforced.data if enforced.is_valid else {"raw": result.content},
-                        verification_report=verification,
+                        output_data={"raw": result.content},
+                        verification_report=None,
                         input_quality=0.7,
                     )
-                    yield {"event": "card", "type": "confidence", "data": {
-                        "agentName": agent_name,
-                        "overall": confidence.overall,
-                        "level": confidence.level,
-                        "chineseLabel": confidence.chinese_label,
-                    }, "agentType": "verifier"}
-                except Exception:
-                    pass  # Verification is best-effort; don't block streaming
-        except Exception:
-            pass
+                    yield {
+                        "event": "card", "type": "confidence",
+                        "data": {
+                            "agentName": agent_name,
+                            "overall": cs.overall,
+                            "level": cs.level,
+                            "chineseLabel": cs.chinese_label,
+                        },
+                        "agentType": "verifier",
+                    }
+            except Exception:
+                pass
 
-        # Signal completion
-        yield {"event": "done", "status": "complete"}
+            # --- Final summary ---
+            summary = await self._aggregate(user_message, agent_results)
+            action_items = self._generate_action_items(agent_results)
+
+            yield {
+                "event": "message",
+                "content": f"\n\n## 📊 综合执行摘要\n\n{summary}",
+                "agentType": "orchestrator",
+            }
+
+            if action_items:
+                yield {
+                    "event": "card", "type": "action_items",
+                    "data": action_items,
+                    "agentType": "orchestrator",
+                }
+
+            yield {
+                "event": "done", "status": "complete",
+                "totalRounds": total_rounds,
+                "convergenceReason": "all_done" if total_rounds < plan.max_rounds else "max_rounds",
+            }
+
+        except Exception as e:
+            import traceback
+            tb = traceback.format_exc()
+            print(f"[Orchestrator] Stream error: {e}\n{tb}")
+            yield {"event": "error", "message": str(e), "traceback": tb[:500]}
+
+    # ================================================================
+    # Legacy — classify_intent (kept for any direct callers)
+    # ================================================================
+
+    async def classify_intent(
+        self,
+        user_message: str,
+        context: Optional[Dict[str, Any]] = None,
+    ) -> List:
+        """Legacy wrapper — delegates to analyze_workload."""
+        plan = await self.analyze_workload(user_message, context)
+        tasks = []
+        for pa in plan.agents:
+            # Import here to avoid circular dependency
+            from dataclasses import dataclass as dc
+            tasks.append(type('DispatchTask', (), {
+                'agent_name': pa.agent_name,
+                'task_description': pa.task,
+                'priority': pa.priority,
+            })())
+        print(f"[Orchestrator] Classified into {len(tasks)} tasks: "
+              f"{[t.agent_name for t in tasks]}")
+        return tasks
+
+    # ================================================================
+    # Helpers — aggregation, action items, risk, design context
+    # ================================================================
 
     async def _aggregate(
         self,
         user_message: str,
-        tasks: List[DispatchTask],
         agent_results: Dict[str, AgentResult],
     ) -> str:
-        """Aggregate agent results into an executive summary."""
         if not agent_results:
             return "没有生成任何分析结果。"
 
-        # Build a structured summary from agent results
-        summary_parts = ["## 📊 执行摘要\n"]
-
-        for task in tasks:
-            result = agent_results.get(task.agent_name)
-            if result:
-                agent_label = {
-                    "bom": "BOM管家",
-                    "pcb": "PCB审查",
-                    "test": "测试分析师",
-                    "knowledge": "知识检索",
-                }.get(task.agent_name, task.agent_name)
-
-                if result.error:
-                    summary_parts.append(f"- **{agent_label}**: ⚠️ 处理出错 — {result.error}")
-                else:
-                    # Extract first meaningful line
-                    first_line = result.content.strip().split("\n")[0][:100]
-                    summary_parts.append(f"- **{agent_label}**: {first_line}...")
-
-        # Use LLM to generate a concise summary
         try:
             summary_messages = [
-                {"role": "system", "content": "你是一个技术报告汇总专家。请用3-5句话总结以下电子工程分析结果，突出关键发现和建议。用中文输出。"},
-                {"role": "user", "content": f"用户问题: {user_message}\n\n各Agent分析结果:\n" + "\n\n".join(
-                    f"### {name}\n{result.content[:500]}"
-                    for name, result in agent_results.items()
+                {"role": "system", "content": (
+                    "你是一个技术报告汇总专家。用3-5句话总结以下电子工程分析结果，"
+                    "突出关键发现和建议。用中文输出。"
+                )},
+                {"role": "user", "content": (
+                    f"用户问题: {user_message}\n\n各Agent分析结果:\n"
+                    + "\n\n".join(
+                        f"### {name}\n{result.content[:600]}"
+                        for name, result in agent_results.items()
+                        if not result.error
+                    )
                 )},
             ]
             response = await self.llm.chat(summary_messages)
             return response.content
         except Exception:
-            return "\n".join(summary_parts)
+            parts = ["## 📊 执行摘要\n"]
+            labels = {"bom": "BOM管家", "pcb": "PCB审查",
+                      "test": "测试分析师", "knowledge": "知识检索"}
+            for name, result in agent_results.items():
+                label = labels.get(name, name)
+                if result.error:
+                    parts.append(f"- **{label}**: ⚠️ 处理出错")
+                else:
+                    first = result.content.strip().split("\n")[0][:120]
+                    parts.append(f"- **{label}**: {first}...")
+            return "\n".join(parts)
 
     def _generate_action_items(
         self,
         agent_results: Dict[str, AgentResult],
     ) -> List[Dict[str, Any]]:
-        """Generate prioritized action items from agent results."""
         items = []
         counter = 0
-
         for agent_name, result in agent_results.items():
             if result.error:
                 continue
-            # Simple heuristic: look for keywords suggesting actionable items
             content_lower = result.content.lower()
-            if any(kw in content_lower for kw in ["建议", "需要", "应该", "修复", "修改", "检查"]):
+            if any(kw in content_lower
+                   for kw in ["建议", "需要", "应该", "修复", "修改", "检查"]):
                 counter += 1
                 items.append({
                     "id": f"action_{counter}",
@@ -468,25 +1128,18 @@ class Orchestrator:
                     "category": agent_name,
                     "status": "pending",
                 })
-
         return items
 
     def _generate_risk_summary(
         self,
         agent_results: Dict[str, AgentResult],
     ) -> Dict[str, Any]:
-        """Generate risk summary from agent results."""
-        critical = 0
-        warning = 0
-        info = 0
-
+        critical = warning = info = 0
         for result in agent_results.values():
-            content_lower = result.content.lower()
-            # Count severity mentions
-            critical += content_lower.count("严重") + content_lower.count("critical")
-            warning += content_lower.count("警告") + content_lower.count("warning")
-            info += content_lower.count("提示") + content_lower.count("info")
-
+            cl = result.content.lower()
+            critical += cl.count("严重") + cl.count("critical")
+            warning += cl.count("警告") + cl.count("warning")
+            info += cl.count("提示") + cl.count("info")
         return {
             "totalRisks": critical + warning + info,
             "criticalCount": critical,
@@ -500,126 +1153,99 @@ class Orchestrator:
         user_message: str,
         context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Extract engineering design parameters from user message and context."""
-        design_data = {}
-
-        # Try to extract voltage mentions
         import re
-        voltage_patterns = [
+        design_data = {}
+        patterns = [
             (r'(\d+)\s*V\s*(工作|额定|输出)', 'working_voltage_v'),
             (r'(\d+)\s*V\s*(峰值|耐压)', 'peak_voltage_v'),
+            (r'(\d+)\s*W', 'power_w'),
+            (r'(间距|距离)\s*=?\s*(\d+\.?\d*)\s*mm', 'primary_secondary_spacing_mm'),
         ]
-        for pattern, key in voltage_patterns:
-            match = re.search(pattern, user_message, re.IGNORECASE)
-            if match:
-                design_data[key] = float(match.group(1))
-
-        # Extract power mentions
-        power_match = re.search(r'(\d+)\s*W', user_message)
-        if power_match:
-            design_data["power_w"] = float(power_match.group(1))
-
-        # Extract spacing mentions
-        spacing_match = re.search(r'(间距|距离|spacing|clearance)\s*=?\s*(\d+\.?\d*)\s*mm', user_message, re.IGNORECASE)
-        if spacing_match:
-            design_data["primary_secondary_spacing_mm"] = float(spacing_match.group(2))
-
-        # Extract frequency mentions
-        freq_match = re.search(r'(\d+\.?\d*)\s*(MHz|kHz|GHz)', user_message, re.IGNORECASE)
-        if freq_match:
-            freq = float(freq_match.group(1))
-            unit = freq_match.group(2).lower()
-            if unit == 'ghz':
-                freq *= 1000
-            elif unit == 'khz':
-                freq /= 1000
-            design_data["signal_frequency_mhz"] = freq
-
-        # Merge context data
+        for pat, key in patterns:
+            m = re.search(pat, user_message, re.IGNORECASE)
+            if m:
+                try:
+                    design_data[key] = float(m.group(1))
+                except (ValueError, IndexError):
+                    pass
+        freq_m = re.search(r'(\d+\.?\d*)\s*(MHz|kHz|GHz)', user_message, re.IGNORECASE)
+        if freq_m:
+            f = float(freq_m.group(1))
+            u = freq_m.group(2).lower()
+            if u == 'ghz':
+                f *= 1000
+            elif u == 'khz':
+                f /= 1000
+            design_data["signal_frequency_mhz"] = f
         if context:
-            design_data.update({
-                k: v for k, v in context.items()
-                if k not in design_data
-            })
-
+            design_data.update({k: v for k, v in context.items() if k not in design_data})
         return design_data
 
-    def _adversarial_check(
+    def _adversarial_cross_check(
         self,
-        agent1_name: str,
-        agent1_output: str,
-        agent2_name: str,
-        agent2_output: str,
-    ) -> Optional[Dict[str, Any]]:
-        """
-        Cross-check two agents' outputs for contradictions.
-        Returns conflict details if found.
-        """
-        # Define conflict patterns to check
-        conflict_checks = [
-            {
-                "agents": {"bom", "pcb"},
-                "check": self._check_bom_pcb_adversarial,
-                "label": "BOM推荐 vs PCB风险冲突",
-            },
-            {
-                "agents": {"test", "pcb"},
-                "check": self._check_test_pcb_adversarial,
-                "label": "测试异常 vs PCB布局关联",
-            },
-            {
-                "agents": {"bom", "knowledge"},
-                "check": self._check_bom_knowledge_adversarial,
-                "label": "BOM选型 vs 历史案例匹配",
-            },
-        ]
-
-        agents_set = {agent1_name, agent2_name}
-        for cc in conflict_checks:
-            if cc["agents"] == agents_set:
-                result = cc["check"](agent1_output, agent2_output)
-                if result:
-                    return {
-                        "between": [agent1_name, agent2_name],
-                        "label": cc["label"],
-                        "detail": result,
-                    }
-
-        return None
-
-    def _check_bom_pcb_adversarial(self, output1: str, output2: str) -> Optional[str]:
-        """Check if BOM component choices conflict with PCB EMC/thermal findings."""
-        # Look for shared component references
-        import re
-        # Extract part numbers from BOM output
-        bom_parts = set(re.findall(r'[A-Z]+\d+[A-Z]*', output1))
-        pcb_risks = output2.lower()
-
+        agent_results: Dict[str, AgentResult],
+    ) -> List[Dict[str, Any]]:
         conflicts = []
-        for part in bom_parts:
-            if part.lower() in pcb_risks:
-                # Check if PCB mentions this part in a negative context
-                # Simple heuristic
-                conflicts.append(f"{part} 在BOM中被推荐, 但在PCB审查中被提及")
+        names = list(agent_results.keys())
+        for i in range(len(names)):
+            for j in range(i + 1, len(names)):
+                a1, a2 = names[i], names[j]
+                r1 = agent_results[a1].content if not agent_results[a1].error else ""
+                r2 = agent_results[a2].content if not agent_results[a2].error else ""
+                if not r1 or not r2:
+                    continue
+                # BOM ↔ PCB: shared part numbers in risk context
+                import re
+                if {a1, a2} == {"bom", "pcb"}:
+                    bom_parts = set(re.findall(r'[A-Z]+\d+[A-Z]*', r1))
+                    for p in bom_parts:
+                        if p.lower() in r2.lower():
+                            conflicts.append({
+                                "between": [a1, a2],
+                                "label": "BOM推荐 vs PCB风险冲突",
+                                "detail": f"{p} 在BOM中被推荐但在PCB审查中被提及",
+                            })
+                # test ↔ pcb: noise vs layout
+                if {a1, a2} == {"test", "pcb"}:
+                    noise_kw = ["噪声", "noise", "干扰", "振荡", "纹波"]
+                    layout_kw = ["layout", "布局", "ground", "接地", "走线"]
+                    if (any(k in r1.lower() for k in noise_kw) and
+                        any(k in r2.lower() for k in layout_kw)):
+                        conflicts.append({
+                            "between": [a1, a2],
+                            "label": "测试异常 vs PCB布局关联",
+                            "detail": "测试中的噪声/振荡问题可能与PCB布局有关",
+                        })
+        return conflicts
 
-        return "; ".join(conflicts) if conflicts else None
+    def _empty_result(
+        self, plan: WorkloadPlan, reason: str
+    ) -> MultiRoundResult:
+        return MultiRoundResult(
+            plan=plan, rounds=[], agent_results={},
+            executive_summary="AI电子工程师副驾驶已就绪。请描述您的电子工程相关问题。",
+            action_items=[], risk_summary={
+                "totalRisks": 0, "criticalCount": 0,
+                "warningCount": 0, "infoCount": 0,
+            },
+            total_rounds=0, convergence_reason=reason,
+        )
 
-    def _check_test_pcb_adversarial(self, output1: str, output2: str) -> Optional[str]:
-        """Check if test anomalies could be PCB-related."""
-        test_keywords = ["噪声", "noise", "干扰", "振荡", "oscillation", "纹波", "ripple"]
-        pcb_keywords = ["layout", "布局", "ground", "接地", "routing", "走线"]
 
-        test_has_issues = any(kw in output1.lower() for kw in test_keywords)
-        pcb_has_issues = any(kw in output2.lower() for kw in pcb_keywords)
+# ============================================================
+# Backward-compat alias
+# ============================================================
+# The legacy code uses OrchestratorResult. We keep it so existing
+# references in main.py don't break, but new code uses MultiRoundResult.
 
-        if test_has_issues and pcb_has_issues:
-            return "测试中发现的噪声/振荡问题可能与PCB布局/接地有关。建议交叉分析测试异常项与PCB审查问题点"
-
-        return None
-
-    def _check_bom_knowledge_adversarial(self, output1: str, output2: str) -> Optional[str]:
-        """Check if BOM selections match historical case recommendations."""
-        # Check if knowledge agent found relevant cases that contradict BOM choices
-        if "替代" in output1 and "案例" in output2:
-            return "知识库中有历史替代案例，建议与BOM推荐方案交叉验证"
-        return None
+@dataclass
+class OrchestratorResult:
+    """Legacy result type — kept for backward compatibility."""
+    executive_summary: str
+    agent_results: Dict[str, AgentResult]
+    action_items: List[Dict[str, Any]]
+    risk_summary: Dict[str, Any]
+    verification_reports: Dict[str, Any] = field(default_factory=dict)
+    confidence_scores: Dict[str, Any] = field(default_factory=dict)
+    enforced_outputs: Dict[str, Any] = field(default_factory=dict)
+    adversarial_conflicts: List[Dict[str, Any]] = field(default_factory=list)

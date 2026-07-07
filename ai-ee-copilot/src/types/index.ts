@@ -72,7 +72,7 @@ export interface Message {
 export interface FileAttachment {
   id: string
   filename: string
-  fileType: 'excel' | 'pdf' | 'image' | 'gerber' | 'other'
+  fileType: 'excel' | 'pdf' | 'image' | 'gerber' | 'text' | 'python' | 'archive' | 'other'
   filePath: string
   fileSize: number
   previewUrl?: string
@@ -323,6 +323,8 @@ export interface LLMSettings {
   baseUrl: string | null
   maxTokens: number
   temperature: number
+  mode: 'normal' | 'cc-switch'
+  proxyPort: number
 }
 
 export interface EmbeddingSettings {

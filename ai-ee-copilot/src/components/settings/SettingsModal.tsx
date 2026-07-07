@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useSettingsStore } from '@/stores/settingsStore'
-import { X, Key, Globe, Palette, Cpu, Save, RotateCcw, Eye, EyeOff, Database } from 'lucide-react'
+import { X, Key, Globe, Palette, Cpu, Save, RotateCcw, Eye, EyeOff, Database, Server, Wifi } from 'lucide-react'
 import type { LLMSettings, EmbeddingSettings, AppearanceSettings } from '@/types'
 import { KnowledgeManager } from './KnowledgeManager'
 
@@ -133,151 +133,315 @@ function LLMSettingsTab({
   onChange: (s: Partial<LLMSettings>) => void
 }) {
   const [showKey, setShowKey] = useState(false)
+  const isProxy = settings.mode === 'cc-switch'
 
   return (
     <div className="space-y-5">
-      {/* Provider */}
+      {/* ================================================ */}
+      {/* MODE TOGGLE — 泾渭分明的两种模式                  */}
+      {/* ================================================ */}
       <div>
-        <label className="block text-sm font-medium mb-2">Provider</label>
-        <div className="grid grid-cols-3 gap-2">
-          {(['anthropic', 'openai', 'custom'] as const).map((p) => (
-            <button
-              key={p}
-              onClick={() => onChange({ provider: p })}
-              className={`px-3 py-2 rounded-lg text-sm font-medium border transition-colors ${
-                settings.provider === p
-                  ? 'border-primary bg-primary/10 text-primary'
-                  : 'border-border hover:border-primary/50'
-              }`}
-            >
-              {PROVIDER_LABELS[p]}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* API Key */}
-      <div>
-        <label className="block text-sm font-medium mb-2">API Key</label>
-        <div className="relative">
-          <input
-            type={showKey ? 'text' : 'password'}
-            value={settings.apiKey}
-            onChange={(e) => onChange({ apiKey: e.target.value })}
-            placeholder="sk-..."
-            className="w-full pl-3 pr-10 py-2 rounded-lg border border-border bg-background text-sm outline-none focus:ring-1 focus:ring-primary"
-          />
+        <label className="block text-sm font-medium mb-3">运行模式</label>
+        <div className="grid grid-cols-2 gap-3">
+          {/* Normal mode card */}
           <button
-            onClick={() => setShowKey(!showKey)}
-            className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-muted-foreground hover:text-foreground"
+            onClick={() => onChange({ mode: 'normal' })}
+            className={`p-4 rounded-xl border-2 text-left transition-all ${
+              !isProxy
+                ? 'border-primary bg-primary/5 shadow-sm'
+                : 'border-border hover:border-primary/30 bg-card'
+            }`}
           >
-            {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+            <div className="flex items-center gap-2 mb-1">
+              <Globe className={`w-4 h-4 ${!isProxy ? 'text-primary' : 'text-muted-foreground'}`} />
+              <span className={`text-sm font-semibold ${!isProxy ? 'text-primary' : ''}`}>
+                标准模式
+              </span>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              请求发往所选 Provider 的 API 端点
+            </p>
+          </button>
+
+          {/* cc-switch proxy mode card */}
+          <button
+            onClick={() => onChange({ mode: 'cc-switch' })}
+            className={`p-4 rounded-xl border-2 text-left transition-all ${
+              isProxy
+                ? 'border-primary bg-primary/5 shadow-sm'
+                : 'border-border hover:border-primary/30 bg-card'
+            }`}
+          >
+            <div className="flex items-center gap-2 mb-1">
+              <Server className={`w-4 h-4 ${isProxy ? 'text-primary' : 'text-muted-foreground'}`} />
+              <span className={`text-sm font-semibold ${isProxy ? 'text-primary' : ''}`}>
+                cc-switch 代理
+              </span>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              请求以 Anthropic 格式发往本地代理
+            </p>
           </button>
         </div>
-        <p className="text-xs text-muted-foreground mt-1">
-          API Key仅存储在本机，不会上传到任何第三方服务器
-        </p>
+        {/* Visual mode indicator */}
+        <div className={`mt-2 flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium ${
+          isProxy
+            ? 'bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-400 border border-amber-200 dark:border-amber-800'
+            : 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800'
+        }`}>
+          {isProxy ? (
+            <>
+              <Wifi className="w-3.5 h-3.5" />
+              <span>
+                当前: cc-switch 代理 — 请求 → 127.0.0.1:{settings.proxyPort}
+                &nbsp;· 模型: {settings.model}
+              </span>
+            </>
+          ) : (
+            <>
+              <Globe className="w-3.5 h-3.5" />
+              <span>
+                当前: 标准模式 — Provider: {PROVIDER_LABELS[settings.provider] || settings.provider}
+                &nbsp;· 模型: {settings.model}
+              </span>
+            </>
+          )}
+        </div>
       </div>
 
-      {/* Model */}
-      <div>
-        <label className="block text-sm font-medium mb-2">模型</label>
-        <select
-          value={settings.model}
-          onChange={(e) => onChange({ model: e.target.value })}
-          className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm outline-none focus:ring-1 focus:ring-primary"
-        >
-          {settings.provider === 'anthropic' && (
-            <>
+      {/* ================================================ */}
+      {/* cc-switch 模式专属配置                                 */}
+      {/* ================================================ */}
+      {isProxy && (
+        <>
+          {/* Proxy Port */}
+          <div>
+            <label className="block text-sm font-medium mb-2">
+              代理端口
+              <span className="text-xs text-muted-foreground ml-1">
+                (cc switch 监听端口)
+              </span>
+            </label>
+            <div className="flex items-center gap-2">
+              <span className="text-sm text-muted-foreground shrink-0">127.0.0.1:</span>
+              <input
+                type="number"
+                value={settings.proxyPort}
+                onChange={(e) => {
+                  const v = parseInt(e.target.value, 10)
+                  if (v >= 1 && v <= 65535) onChange({ proxyPort: v })
+                }}
+                className="w-28 px-3 py-2 rounded-lg border border-border bg-background text-sm outline-none focus:ring-1 focus:ring-primary font-mono"
+              />
+            </div>
+            <p className="text-xs text-muted-foreground mt-1">
+              cc switch 代理的本地监听端口，默认 15721。请求将以 Anthropic Messages API 格式发往此端口。
+            </p>
+          </div>
+
+          {/* Model (cc-switch: proxy handles translation) */}
+          <div>
+            <label className="block text-sm font-medium mb-2">
+              模型
+              <span className="text-xs text-muted-foreground ml-1">
+                (代理负责映射到实际后端)
+              </span>
+            </label>
+            <select
+              value={settings.model}
+              onChange={(e) => onChange({ model: e.target.value })}
+              className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm outline-none focus:ring-1 focus:ring-primary"
+            >
               <option value="claude-opus-4-8">Claude Opus 4.8 (最强)</option>
               <option value="claude-sonnet-5">Claude Sonnet 5 (推荐)</option>
               <option value="claude-haiku-4-5">Claude Haiku 4.5 (快速)</option>
-            </>
-          )}
-          {settings.provider === 'openai' && (
-            <>
-              <option value="gpt-4o">GPT-4o (推荐)</option>
-              <option value="gpt-4o-mini">GPT-4o Mini (快速)</option>
-            </>
-          )}
-          {settings.provider === 'custom' && (
-            <option value={settings.model}>{settings.model || '自定义模型'}</option>
-          )}
-        </select>
-        {settings.provider === 'custom' && (
-          <input
-            type="text"
-            value={settings.model}
-            onChange={(e) => onChange({ model: e.target.value })}
-            placeholder="输入模型名称..."
-            className="w-full mt-2 px-3 py-2 rounded-lg border border-border bg-background text-sm outline-none focus:ring-1 focus:ring-primary"
-          />
-        )}
-      </div>
-
-      {/* Base URL (for cc switch / proxy / custom endpoint) */}
-      {(settings.provider === 'custom' || settings.provider === 'anthropic') && (
-        <div>
-          <label className="block text-sm font-medium mb-2">
-            API Base URL
-            {settings.provider === 'anthropic' && (
-              <span className="text-xs text-muted-foreground ml-1">(cc switch / 代理)</span>
-            )}
-          </label>
-          <input
-            type="text"
-            value={settings.baseUrl || ''}
-            onChange={(e) => onChange({ baseUrl: e.target.value || null })}
-            placeholder={
-              settings.provider === 'anthropic'
-                ? 'https://api.anthropic.com (留空使用默认)'
-                : 'https://api.example.com/v1'
-            }
-            className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm outline-none focus:ring-1 focus:ring-primary"
-          />
-          {settings.provider === 'anthropic' && (
+            </select>
             <p className="text-xs text-muted-foreground mt-1">
-              如需通过 cc switch 等代理访问，填写代理地址。也可通过环境变量 ANTHROPIC_BASE_URL 设置。
+              你选择的模型名会发送给代理 — 代理内部负责翻译为实际后端模型。API Key 由代理管理，无需在此填写。
             </p>
-          )}
-        </div>
+          </div>
+
+          {/* Token / Temp sliders still usable in proxy mode */}
+          <div>
+            <label className="block text-sm font-medium mb-2">
+              最大Token数: {settings.maxTokens}
+            </label>
+            <input
+              type="range"
+              min={1024}
+              max={32768}
+              step={1024}
+              value={settings.maxTokens}
+              onChange={(e) => onChange({ maxTokens: Number(e.target.value) })}
+              className="w-full"
+            />
+          </div>
+
+          <div>
+            <label className="block text-sm font-medium mb-2">
+              温度: {settings.temperature.toFixed(1)}
+            </label>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.1}
+              value={settings.temperature}
+              onChange={(e) => onChange({ temperature: Number(e.target.value) })}
+              className="w-full"
+            />
+            <div className="flex justify-between text-xs text-muted-foreground mt-1">
+              <span>精确 (0.0)</span>
+              <span>创造性 (1.0)</span>
+            </div>
+          </div>
+        </>
       )}
 
-      {/* Max Tokens */}
-      <div>
-        <label className="block text-sm font-medium mb-2">
-          最大Token数: {settings.maxTokens}
-        </label>
-        <input
-          type="range"
-          min={1024}
-          max={32768}
-          step={1024}
-          value={settings.maxTokens}
-          onChange={(e) => onChange({ maxTokens: Number(e.target.value) })}
-          className="w-full"
-        />
-      </div>
+      {/* ================================================ */}
+      {/* 标准模式配置 (provider / key / model / base_url)    */}
+      {/* ================================================ */}
+      {!isProxy && (
+        <>
+          {/* Provider */}
+          <div>
+            <label className="block text-sm font-medium mb-2">Provider</label>
+            <div className="grid grid-cols-3 gap-2">
+              {(['anthropic', 'openai', 'custom'] as const).map((p) => (
+                <button
+                  key={p}
+                  onClick={() => onChange({ provider: p })}
+                  className={`px-3 py-2 rounded-lg text-sm font-medium border transition-colors ${
+                    settings.provider === p
+                      ? 'border-primary bg-primary/10 text-primary'
+                      : 'border-border hover:border-primary/50'
+                  }`}
+                >
+                  {PROVIDER_LABELS[p]}
+                </button>
+              ))}
+            </div>
+          </div>
 
-      {/* Temperature */}
-      <div>
-        <label className="block text-sm font-medium mb-2">
-          温度: {settings.temperature.toFixed(1)}
-        </label>
-        <input
-          type="range"
-          min={0}
-          max={1}
-          step={0.1}
-          value={settings.temperature}
-          onChange={(e) => onChange({ temperature: Number(e.target.value) })}
-          className="w-full"
-        />
-        <div className="flex justify-between text-xs text-muted-foreground mt-1">
-          <span>精确 (0.0)</span>
-          <span>创造性 (1.0)</span>
-        </div>
-      </div>
+          {/* API Key */}
+          <div>
+            <label className="block text-sm font-medium mb-2">API Key</label>
+            <div className="relative">
+              <input
+                type={showKey ? 'text' : 'password'}
+                value={settings.apiKey}
+                onChange={(e) => onChange({ apiKey: e.target.value })}
+                placeholder="sk-..."
+                className="w-full pl-3 pr-10 py-2 rounded-lg border border-border bg-background text-sm outline-none focus:ring-1 focus:ring-primary"
+              />
+              <button
+                onClick={() => setShowKey(!showKey)}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-muted-foreground hover:text-foreground"
+              >
+                {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+            <p className="text-xs text-muted-foreground mt-1">
+              API Key仅存储在本机，不会上传到任何第三方服务器
+            </p>
+          </div>
+
+          {/* Model */}
+          <div>
+            <label className="block text-sm font-medium mb-2">模型</label>
+            <select
+              value={settings.model}
+              onChange={(e) => onChange({ model: e.target.value })}
+              className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm outline-none focus:ring-1 focus:ring-primary"
+            >
+              {settings.provider === 'anthropic' && (
+                <>
+                  <option value="claude-opus-4-8">Claude Opus 4.8 (最强)</option>
+                  <option value="claude-sonnet-5">Claude Sonnet 5 (推荐)</option>
+                  <option value="claude-haiku-4-5">Claude Haiku 4.5 (快速)</option>
+                </>
+              )}
+              {settings.provider === 'openai' && (
+                <>
+                  <option value="gpt-4o">GPT-4o (推荐)</option>
+                  <option value="gpt-4o-mini">GPT-4o Mini (快速)</option>
+                </>
+              )}
+              {settings.provider === 'custom' && (
+                <option value={settings.model}>{settings.model || '自定义模型'}</option>
+              )}
+            </select>
+            {settings.provider === 'custom' && (
+              <input
+                type="text"
+                value={settings.model}
+                onChange={(e) => onChange({ model: e.target.value })}
+                placeholder="输入模型名称..."
+                className="w-full mt-2 px-3 py-2 rounded-lg border border-border bg-background text-sm outline-none focus:ring-1 focus:ring-primary"
+              />
+            )}
+          </div>
+
+          {/* Base URL */}
+          {(settings.provider === 'custom' || settings.provider === 'anthropic') && (
+            <div>
+              <label className="block text-sm font-medium mb-2">
+                API Base URL
+                <span className="text-xs text-muted-foreground ml-1">
+                  (自定义端点 / 代理地址)
+                </span>
+              </label>
+              <input
+                type="text"
+                value={settings.baseUrl || ''}
+                onChange={(e) => onChange({ baseUrl: e.target.value || null })}
+                placeholder={
+                  settings.provider === 'anthropic'
+                    ? 'https://api.anthropic.com (留空使用默认)'
+                    : 'https://api.example.com/v1'
+                }
+                className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm outline-none focus:ring-1 focus:ring-primary"
+              />
+            </div>
+          )}
+
+          {/* Max Tokens */}
+          <div>
+            <label className="block text-sm font-medium mb-2">
+              最大Token数: {settings.maxTokens}
+            </label>
+            <input
+              type="range"
+              min={1024}
+              max={32768}
+              step={1024}
+              value={settings.maxTokens}
+              onChange={(e) => onChange({ maxTokens: Number(e.target.value) })}
+              className="w-full"
+            />
+          </div>
+
+          {/* Temperature */}
+          <div>
+            <label className="block text-sm font-medium mb-2">
+              温度: {settings.temperature.toFixed(1)}
+            </label>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.1}
+              value={settings.temperature}
+              onChange={(e) => onChange({ temperature: Number(e.target.value) })}
+              className="w-full"
+            />
+            <div className="flex justify-between text-xs text-muted-foreground mt-1">
+              <span>精确 (0.0)</span>
+              <span>创造性 (1.0)</span>
+            </div>
+          </div>
+        </>
+      )}
     </div>
   )
 }

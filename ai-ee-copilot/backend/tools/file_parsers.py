@@ -1,10 +1,16 @@
 """
 File processing tools — Excel, PDF, Gerber, and image parsers.
+All parser functions are hardened against malformed / oversized inputs.
 """
 import json
 import subprocess
 from pathlib import Path
 from typing import List, Dict, Any, Optional
+
+from core.file_config import (
+    PANDAS_MAX_ROWS, PDF_MAX_PAGES,
+    IMAGE_MAX_PIXELS, IMAGE_MAX_DIMENSION,
+)
 
 
 def parse_excel(file_path: str, header_row: int = 0) -> Dict[str, Any]:
@@ -17,93 +23,110 @@ def parse_excel(file_path: str, header_row: int = 0) -> Dict[str, Any]:
 
     try:
         if path.suffix.lower() in ('.xlsx', '.xls'):
-            # Try reading with openpyxl first (preserves formatting)
-            df = pd.read_excel(file_path, header=header_row)
+            df = pd.read_excel(file_path, header=header_row, nrows=PANDAS_MAX_ROWS)
         elif path.suffix.lower() == '.csv':
-            # Try common Chinese encodings
             for enc in ['utf-8', 'gbk', 'gb2312', 'gb18030']:
                 try:
-                    df = pd.read_csv(file_path, encoding=enc, header=header_row)
+                    df = pd.read_csv(file_path, encoding=enc, header=header_row,
+                                     nrows=PANDAS_MAX_ROWS)
                     break
                 except UnicodeDecodeError:
                     continue
             else:
-                df = pd.read_csv(file_path, encoding='utf-8', errors='replace', header=header_row)
+                df = pd.read_csv(file_path, encoding='utf-8', errors='replace',
+                                 header=header_row, nrows=PANDAS_MAX_ROWS)
         else:
             return {"error": f"不支持的文件格式: {path.suffix}"}
 
-        # Clean data
         df = df.fillna("")
-        df = df.dropna(how='all')  # Remove fully empty rows
+        df = df.dropna(how='all')
 
         return {
             "file_name": path.name,
             "columns": df.columns.tolist(),
             "row_count": len(df),
             "column_count": len(df.columns),
-            "data": df.head(200).to_dict(orient="records"),  # Limit rows
+            "data": df.head(200).to_dict(orient="records"),
             "summary": {
                 "total_rows": len(df),
                 "total_columns": len(df.columns),
+                "truncated": len(df) >= PANDAS_MAX_ROWS,
             },
         }
     except Exception as e:
         return {"error": f"Excel解析失败: {str(e)}"}
 
 
-def parse_pdf_text(file_path: str, max_pages: int = 50) -> Dict[str, Any]:
-    """Extract text from PDF file."""
+def parse_pdf_text(file_path: str, max_pages: int = None) -> Dict[str, Any]:
+    """Extract text from PDF file — hardened against corrupt/encrypted PDFs."""
+    if max_pages is None:
+        max_pages = PDF_MAX_PAGES
+
     path = Path(file_path)
     if not path.exists():
         return {"error": f"文件不存在: {file_path}"}
 
+    text = ""
+    pages_text = []
+
+    # ---- try fitz first, fall back to pdfplumber ----
+    for engine, parse_fn in [
+        ("fitz", _parse_pdf_with_fitz),
+        ("pdfplumber", _parse_pdf_with_pdfplumber),
+    ]:
+        try:
+            text, pages_text = parse_fn(file_path, max_pages)
+            if text.strip():
+                break
+        except Exception as e:
+            print(f"[file_parsers] {engine} failed for {path.name}: {e}")
+            continue
+
+    return {
+        "file_name": path.name,
+        "total_pages": len(pages_text),
+        "pages": pages_text,
+        "full_text": text,
+    }
+
+
+def _parse_pdf_with_fitz(file_path: str, max_pages: int):
+    """Parse PDF with PyMuPDF. Raises on any error (caller catches)."""
+    import fitz
+    doc = fitz.open(file_path)
+    pages_text = []
     try:
-        import fitz  # PyMuPDF
-
-        doc = fitz.open(file_path)
-        pages_text = []
-
         for i, page in enumerate(doc):
             if i >= max_pages:
                 break
-            text = page.get_text("text")
+            text = page.get_text("text") or ""
             pages_text.append({
                 "page": i + 1,
                 "text": text,
                 "char_count": len(text),
             })
-
+    finally:
         doc.close()
+    full_text = "\n\n".join(p["text"] for p in pages_text)
+    return full_text, pages_text
 
-        return {
-            "file_name": path.name,
-            "total_pages": min(len(pages_text), max_pages),
-            "pages": pages_text,
-            "full_text": "\n\n".join(p["text"] for p in pages_text),
-        }
-    except ImportError:
-        # Fallback: use pdfplumber
-        try:
-            import pdfplumber
-            pages_text = []
-            with pdfplumber.open(file_path) as pdf:
-                for i, page in enumerate(pdf.pages):
-                    if i >= max_pages:
-                        break
-                    text = page.extract_text() or ""
-                    pages_text.append({
-                        "page": i + 1,
-                        "text": text,
-                        "char_count": len(text),
-                    })
-            return {
-                "file_name": path.name,
-                "total_pages": len(pages_text),
-                "pages": pages_text,
-                "full_text": "\n\n".join(p["text"] for p in pages_text),
-            }
-        except Exception as e:
-            return {"error": f"PDF解析失败: {str(e)}"}
+
+def _parse_pdf_with_pdfplumber(file_path: str, max_pages: int):
+    """Parse PDF with pdfplumber. Raises on any error (caller catches)."""
+    import pdfplumber
+    pages_text = []
+    with pdfplumber.open(file_path) as pdf:
+        for i, page in enumerate(pdf.pages):
+            if i >= max_pages:
+                break
+            text = page.extract_text() or ""
+            pages_text.append({
+                "page": i + 1,
+                "text": text,
+                "char_count": len(text),
+            })
+    full_text = "\n\n".join(p["text"] for p in pages_text)
+    return full_text, pages_text
 
 
 def parse_pdf_tables(file_path: str, max_pages: int = 30) -> Dict[str, Any]:
@@ -208,9 +231,13 @@ def parse_gerber(file_path: str) -> Dict[str, Any]:
 
 
 def parse_image_for_vision(file_path: str) -> Dict[str, Any]:
-    """Prepare an image for vision LLM analysis. Returns base64 encoded image."""
+    """Prepare an image for vision LLM analysis. Hardened against decompression bombs."""
     import base64
-    from PIL import Image
+    from PIL import Image, ImageFile
+
+    # PIL decompression bomb protection
+    Image.MAX_IMAGE_PIXELS = IMAGE_MAX_PIXELS
+
     import io
 
     path = Path(file_path)
@@ -220,16 +247,30 @@ def parse_image_for_vision(file_path: str) -> Dict[str, Any]:
     try:
         img = Image.open(file_path)
 
+        # Early dimension guard (before resize)
+        w, h = img.size
+        if w > IMAGE_MAX_DIMENSION or h > IMAGE_MAX_DIMENSION:
+            return {
+                "error": f"图片尺寸过大({w}×{h}), 最大支持{IMAGE_MAX_DIMENSION}×{IMAGE_MAX_DIMENSION}",
+                "width": w, "height": h,
+            }
+
         # Resize large images to a reasonable size for API
         max_dim = 2048
         if max(img.size) > max_dim:
             ratio = max_dim / max(img.size)
             new_size = (int(img.size[0] * ratio), int(img.size[1] * ratio))
-            img = img.resize(new_size, Image.LANCZOS)
+            # Use Image.Resampling.LANCZOS for newer PIL
+            try:
+                img = img.resize(new_size, Image.Resampling.LANCZOS)
+            except AttributeError:
+                img = img.resize(new_size, Image.LANCZOS)  # fallback for older PIL
 
-        # Convert to JPEG for smaller size
+        # Convert to JPEG
         buf = io.BytesIO()
-        if img.mode in ('RGBA', 'P'):
+        if img.mode in ('RGBA', 'P', 'LA', 'PA'):
+            img = img.convert('RGB')
+        elif img.mode not in ('RGB', 'L'):
             img = img.convert('RGB')
         img.save(buf, format='JPEG', quality=85)
         img_bytes = buf.getvalue()

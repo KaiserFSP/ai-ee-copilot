@@ -38,29 +38,34 @@ export function InputArea() {
   const handleFileSelect = useCallback(
     async (files: FileList | null) => {
       if (!files) return
+      setError(null) // clear previous errors
       for (let i = 0; i < files.length; i++) {
         const file = files[i]
         const fileType = detectFileType(file.name, file.type)
+        const attachmentId = `file_${Date.now()}_${i}`
         const attachment: FileAttachment = {
-          id: `file_${Date.now()}_${i}`,
+          id: attachmentId,
           filename: file.name,
           fileType,
-          filePath: '', // Will be set by backend after upload
+          filePath: '',
           fileSize: file.size,
         }
         addPendingFile(attachment)
 
-        // Upload file to backend
         try {
           const uploaded = await apiService.uploadFile(file)
-          // Update file path
+          // Update file path in the store entry (find by id in pendingFiles)
           attachment.filePath = uploaded.filePath
-        } catch (err) {
-          console.error('File upload failed:', err)
+        } catch (err: any) {
+          const msg = err?.message || '文件上传失败'
+          setError(msg)
+          removePendingFile(attachmentId)
+          // don't add more files after a failure
+          break
         }
       }
     },
-    [addPendingFile]
+    [addPendingFile, removePendingFile, setError]
   )
 
   // Handle send
@@ -182,7 +187,7 @@ export function InputArea() {
           ref={fileInputRef}
           type="file"
           multiple
-          accept=".xlsx,.xls,.csv,.pdf,.png,.jpg,.jpeg,.gbr,.zip,.txt"
+          accept=".xlsx,.xls,.csv,.pdf,.png,.jpg,.jpeg,.gif,.bmp,.webp,.gbr,.gbl,.gtl,.gts,.gbs,.gto,.gbo,.gko,.gpt,.gpb,.drl,.txt,.md,.py,.zip,.rar,.7z,.tar,.gz"
           className="hidden"
           onChange={(e) => handleFileSelect(e.target.files)}
         />
@@ -230,14 +235,16 @@ function detectFileType(
   filename: string,
   mimeType: string
 ): FileAttachment['fileType'] {
-  const ext = filename.split('.').pop()?.toLowerCase()
+  const ext = filename.split('.').pop()?.toLowerCase() || ''
 
-  if (['xlsx', 'xls', 'csv'].includes(ext || '')) return 'excel'
+  if (['xlsx', 'xls', 'csv'].includes(ext)) return 'excel'
   if (ext === 'pdf') return 'pdf'
-  if (['png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp'].includes(ext || ''))
-    return 'image'
-  if (['gbr', 'gbl', 'gtl', 'gbs', 'gbo', 'gko'].includes(ext || ''))
+  if (['png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp'].includes(ext)) return 'image'
+  if (['gbr', 'gbl', 'gtl', 'gts', 'gbs', 'gto', 'gbo', 'gko', 'gpt', 'gpb', 'drl'].includes(ext))
     return 'gerber'
+  if (['txt', 'md', 'markdown'].includes(ext)) return 'text'
+  if (ext === 'py') return 'python'
+  if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext)) return 'archive'
 
   return 'other'
 }
