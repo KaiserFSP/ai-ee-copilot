@@ -57,20 +57,35 @@ export const apiService = {
     onError: (error: string) => void,
     onThinking?: (text: string, agentType?: string) => void
   ): Promise<void> {
-    // Extract text and files from message
-    const textContent = message.content
-      .filter((c) => c.type === 'text')
-      .map((c) => c.text)
-      .join('\n')
+    // Extract text from all content blocks (including file-attachment hints)
+    const textParts: string[] = []
+    const fileIds: string[] = []
+    const fileMetas: Array<{ id: string; filename: string; fileType: string; filePath: string }> = []
 
-    const fileIds = message.content
-      .filter((c) => c.type === 'file-attachment' && c.file)
-      .map((c) => c.file!.id)
+    for (const c of message.content) {
+      if (c.type === 'text' && c.text) {
+        textParts.push(c.text)
+      }
+      if (c.type === 'file-attachment' && c.file) {
+        fileIds.push(c.file.id)
+        fileMetas.push({
+          id: c.file.id,
+          filename: c.file.filename,
+          fileType: c.file.fileType,
+          filePath: c.file.filePath,
+        })
+        // Include file hint in the text so the backend knows about it even without fileIds processing
+        textParts.push(`[已上传文件: ${c.file.filename} (${c.file.fileType})]`)
+      }
+    }
+
+    const textContent = textParts.join('\n')
 
     const body = JSON.stringify({
       sessionId,
       message: textContent,
       fileIds,
+      fileMetas,  // NEW: pass file metadata alongside IDs
       context: {
         projectName: undefined,
         projectPhase: undefined,
@@ -142,8 +157,9 @@ export const apiService = {
               onComplete(fullContent, agentType)
               return
             }
-          } catch {
-            // Skip malformed JSON
+          } catch (e: any) {
+            // Log parse errors but don't crash the stream
+            console.warn('[SSE] Failed to parse line:', line.slice(0, 80), e?.message || e)
           }
         }
       }

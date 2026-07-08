@@ -72,10 +72,10 @@ SUPPORTED_TYPES: List[FileTypeDef] = [
     FileTypeDef(
         key="image",
         label="图片",
-        extensions={".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"},
+        extensions={".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".svg"},
         mime_types={
             "image/png", "image/jpeg", "image/gif",
-            "image/bmp", "image/webp",
+            "image/bmp", "image/webp", "image/svg+xml",
         },
         max_size_override=20 * 1024 * 1024,  # images: 20 MiB
         parser="parse_image_for_vision",
@@ -83,10 +83,14 @@ SUPPORTED_TYPES: List[FileTypeDef] = [
     FileTypeDef(
         key="gerber",
         label="Gerber PCB 制板文件",
-        extensions={".gbr", ".gbl", ".gtl", ".gts", ".gbs", ".gto", ".gbo", ".gko", ".gpt", ".gpb", ".drl"},
+        extensions={
+            ".gbr", ".gbl", ".gtl", ".gts", ".gbs", ".gto", ".gbo",
+            ".gko", ".gpt", ".gpb", ".drl", ".gm1", ".gm2", ".gm3",
+            ".g1", ".g2", ".g3",  # Altium-generated inner layers
+        },
         mime_types={
             "application/vnd.gerber",
-            "application/octet-stream",  # Gerber often reports as octet-stream
+            "application/octet-stream",
         },
         parser="parse_gerber",
     ),
@@ -122,15 +126,75 @@ SUPPORTED_TYPES: List[FileTypeDef] = [
         },
         max_size_override=100 * 1024 * 1024,  # archives can be larger
     ),
+    # ================================================================
+    # JLC EDA (嘉立创 EDA / EasyEDA) — jlcmcp supported native formats
+    # ================================================================
     FileTypeDef(
-        key="eda_project",
-        label="EDA 工程文件",
-        extensions={".json", ".lceda", ".lcpro", ".epro", ".sch", ".schdoc", ".pcb", ".pcbdoc"},
+        key="jlc_eda",
+        label="嘉立创 EDA 工程文件",
+        extensions={
+            # EasyEDA 标准版工程格式
+            ".eprj", ".eprj2",      # 工程文件 (v1 / v2)
+            ".esch", ".esch2",      # 原理图文件
+            ".epcb", ".epcb2",      # PCB 文件
+            ".elib", ".elib2",      # 元件库文件
+            # JLC EDA 专用格式
+            ".lceda",               # 嘉立创 EDA 工程
+            ".lcpro",               # 嘉立创 EDA Pro 工程
+            # EDA JSON 导出格式 (jlcmcp 内部使用)
+            ".json",                # EDA 工程 JSON 导出
+        },
         mime_types={
             "application/json",
             "application/octet-stream",
         },
         parser="parse_eda_project",
+    ),
+    # ================================================================
+    # Altium Designer — altium-mcp supported native formats
+    # ================================================================
+    FileTypeDef(
+        key="altium",
+        label="Altium Designer 文件",
+        extensions={
+            # 核心文档类型
+            ".SchDoc", ".schdoc",    # 原理图
+            ".PcbDoc", ".pcbdoc",    # PCB
+            ".PrjPcb", ".prjpcb",    # PCB 工程
+            # 库文件
+            ".SchLib", ".schlib",    # 原理图库
+            ".PcbLib", ".pcblib",    # PCB 封装库
+            ".IntLib", ".intlib",    # 集成库 (符号+封装)
+            ".DbLib", ".dblib",      # 数据库库
+            # 工程/工作区
+            ".PrjScr", ".prjscr",    # 脚本工程
+            ".DsnWrk", ".dsnwrk",    # 设计工作区
+            ".OutJob", ".outjob",    # 输出任务
+        },
+        mime_types={
+            "application/octet-stream",
+        },
+        parser="parse_eda_project",
+    ),
+    # ================================================================
+    # CAD / Mechanical interchange — used by PCB engineers with both MCPs
+    # ================================================================
+    FileTypeDef(
+        key="cad_mechanical",
+        label="CAD 机械 / 3D 文件",
+        extensions={
+            ".step", ".stp",        # 3D STEP 模型 (元件3D封装)
+            ".dxf", ".dwg",         # AutoCAD (板框导入/导出)
+            ".idf", ".emn", ".emp", # IDF 3D 板框
+        },
+        mime_types={
+            "application/step",
+            "application/x-step",
+            "application/vnd.dxf",
+            "application/octet-stream",
+            "model/step",
+        },
+        max_size_override=50 * 1024 * 1024,  # 3D models can be large
     ),
 ]
 

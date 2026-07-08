@@ -21,15 +21,36 @@ export function ChatPanel() {
   const scrollRef = useRef<HTMLDivElement>(null)
   const [backendOnline, setBackendOnline] = useState(true)
 
-  // Check backend health
+  // Check backend health with adaptive backoff
   useEffect(() => {
+    let intervalMs = 30000  // start at 30s (was 10s)
+    let timerId: ReturnType<typeof setTimeout>
+    let cancelled = false
+
     const check = async () => {
-      const ok = await apiService.healthCheck()
-      setBackendOnline(ok)
+      try {
+        const ok = await apiService.healthCheck()
+        setBackendOnline(ok)
+        if (ok) {
+          intervalMs = 30000  // reset to normal interval on success
+        } else {
+          intervalMs = Math.min(intervalMs * 1.5, 120_000)  // back off on failure, max 2min
+        }
+      } catch {
+        setBackendOnline(false)
+        intervalMs = Math.min(intervalMs * 1.5, 120_000)
+      }
+      if (!cancelled) {
+        timerId = setTimeout(check, intervalMs)
+      }
     }
+    // Initial check
     check()
-    const interval = setInterval(check, 10000)
-    return () => clearInterval(interval)
+
+    return () => {
+      cancelled = true
+      clearTimeout(timerId)
+    }
   }, [])
 
   // Load messages when active session changes

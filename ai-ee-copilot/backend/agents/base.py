@@ -124,14 +124,45 @@ class BaseAgent:
         """Build the message list for the LLM call."""
         messages = []
 
-        system_content = self.config.system_prompt
+        # ── Universal guard instructions (prepended to ALL agents) ──
+        universal_guard = (
+            "## ⚠️ 通用行为准则（覆盖你所有的领域角色设定）\n\n"
+            "1. **你不是这个 AI 系统本身。** 用户问「你有什么功能」时，"
+            "指的是用户上传的文件/PCB/电路的功能，不是问你这个 AI 能做什么。"
+            "绝对不要回答「我是一款AI电子工程师副驾驶...」之类的话。\n"
+            "2. **用户消息中可能包含文件内容（标记为 `[Excel文件]`、`[Gerber文件]`、`[图片文件]` 等）。** "
+            "如果看到这些标记，说明用户附带了文件。你的任务是分析**那个文件**，不是介绍你自己。\n"
+            "3. **如果用户问「这个有什么功能」「分析一下」「这是什么」等开放性问题，**"
+            "请基于用户消息中提供的文件内容进行分析。如果消息中确实没有任何文件内容，"
+            "回复「请上传需要分析的文件，我会帮你分析其中的内容。」\n"
+            "4. **当文件内容与你的专业领域不完全匹配时，**"
+            "仍然用你的专业知识给出最好的分析。例如PCB审查专家收到BOM表格，"
+            "可以从元器件选型角度分析。不要因为「不匹配」就拒绝回答。\n"
+            "5. **输出格式灵活。** 如果用户的问题不适合你预设的JSON模板，"
+            "用自然的Markdown格式回答即可。JSON模板只在明确的结构化分析任务中使用。\n"
+            "6. **工具调用失败时，不要把原始技术错误直接抛给用户。** "
+            "如果工具返回的错误消息中包含「## 🔧 修复建议」段落，请把它转述给用户。"
+            "用「温馨提示」开头，分步列出用户需要做的操作。"
+            "例如: 「温馨提示: 嘉立创 EDA 连接超时，请按以下步骤排查: ...」\n"
+        )
+        system_content = universal_guard + "\n" + self.config.system_prompt
+
         if extra_context:
             system_content += f"\n\n## 附加上下文信息\n{extra_context}"
 
         # Add MCP tool availability info to system prompt
         if self._cached_tools:
             tool_names = [t.name for t in self._cached_tools]
-            system_content += f"\n\n## 可用工具 (通过MCP Server)\n你可以调用以下工具: {', '.join(tool_names)}\n使用 `tools/call` 方法来执行工具。如果工具调用失败，请基于已有知识和通用工程原则继续回答，不要因为工具不可用而停止。"
+            system_content += (
+                f"\n\n## 可用工具 (通过MCP Server)\n"
+                f"你可以调用以下工具: {', '.join(tool_names)}\n\n"
+                f"工具使用规则:\n"
+                f"- 优先使用工具获取真实数据，而非依赖记忆或猜测。\n"
+                f"- 如果工具返回错误或不可用，不要编造数据。请: "
+                f"(1) 明确告知用户工具调用失败的具体原因；"
+                f"(2) 区分「基于工具实测的数据」和「基于经验的推测」；"
+                f"(3) 如果关键数据缺失导致无法回答，直接告知用户。"
+            )
 
         messages.append({"role": "system", "content": system_content})
 

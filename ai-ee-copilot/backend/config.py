@@ -158,14 +158,18 @@ class ResilienceConfig:
     """
     Central configuration for all network-resilience behaviour.
     All timeouts are in seconds; all retry counts are integers.
+
+    DESIGN RULE: tool-call timeouts must be SHORT (≤15s).
+    A tool that hasn't responded in 15s has a broken connection, not a slow one.
+    Retrying a broken connection won't fix it — fail fast and let the user retry.
     """
 
     # ── MCP Client ────────────────────────────────────────────
-    mcp_call_timeout: float = 120.0        # max seconds for a single tool call
-    mcp_connect_timeout: float = 10.0      # max seconds for MCP server handshake
-    mcp_retry_max: int = 3                 # max retries on transient failures
-    mcp_retry_base_delay: float = 1.0      # base delay for exponential backoff
-    mcp_retry_max_delay: float = 15.0      # cap on retry delay
+    mcp_call_timeout: float = 15.0         # max seconds for a single tool call (was 120s)
+    mcp_connect_timeout: float = 5.0       # max seconds for MCP server handshake (was 10s)
+    mcp_retry_max: int = 1                 # max retries on transient failures (was 3)
+    mcp_retry_base_delay: float = 0.5      # base delay for exponential backoff (was 1.0s)
+    mcp_retry_max_delay: float = 3.0       # cap on retry delay (was 15.0s)
     mcp_health_check_interval: float = 30.0  # seconds between connection health checks
     mcp_tool_cache_ttl: float = 300.0      # 5 min — tool list cache lifetime
 

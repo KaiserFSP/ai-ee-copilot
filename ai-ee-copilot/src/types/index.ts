@@ -73,7 +73,7 @@ export interface Message {
 export interface FileAttachment {
   id: string
   filename: string
-  fileType: 'excel' | 'pdf' | 'image' | 'gerber' | 'text' | 'python' | 'archive' | 'eda_project' | 'other'
+  fileType: 'excel' | 'pdf' | 'image' | 'gerber' | 'text' | 'python' | 'archive' | 'jlc_eda' | 'altium' | 'cad_mechanical' | 'other'
   filePath: string
   fileSize: number
   previewUrl?: string

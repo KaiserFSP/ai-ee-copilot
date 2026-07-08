@@ -54,12 +54,45 @@ class JLCMCPAdapter(BaseMCPClient):
 
     async def call_tool(self, name: str, arguments: Dict[str, Any]) -> MCPCallResult:
         result = await self._jlc.call_tool(name, arguments)
+        # Auto-recover: if the call failed due to timeout/connection,
+        # try to re-establish the chain and retry once
+        if not result.success and self._is_recoverable_error(result.error):
+            import logging
+            logger = logging.getLogger("jlc-agent")
+            logger.warning(
+                f"[JLC Agent] Tool '{name}' failed with '{result.error}', "
+                f"attempting recovery..."
+            )
+            try:
+                await self._jlc.ensure_alive()
+                # Small delay for the reconnection to settle
+                import asyncio
+                await asyncio.sleep(0.5)
+                result = await self._jlc.call_tool(name, arguments)
+                if result.success:
+                    logger.info(f"[JLC Agent] Tool '{name}' succeeded after recovery")
+            except Exception as e:
+                logger.error(f"[JLC Agent] Recovery failed: {e}")
+
         return MCPCallResult(
             success=result.success,
             content=result.content,
             tool_name=result.tool_name,
             error=result.error,
         )
+
+    @staticmethod
+    def _is_recoverable_error(error: Optional[str]) -> bool:
+        """Check if an error is likely recoverable by reconnecting."""
+        if not error:
+            return False
+        error_lower = error.lower()
+        recoverable = [
+            "timeout", "timed out", "disconnected", "no response",
+            "connection", "refused", "reset", "broken pipe",
+            "websocket", "not connected",
+        ]
+        return any(kw in error_lower for kw in recoverable)
 
     async def health_check(self) -> bool:
         return await self._jlc.health_check()
@@ -134,6 +167,9 @@ JLC_SYSTEM_PROMPT = """你是一位资深的嘉立创 EDA (LCEDA) PCB 设计专�
 
 ### 操作流程
 对于复杂的 PCB 修改任务，按以下步骤执行：
+0. **必须先执行连接预检**: 在第一次工具调用之前，先调用 `pcb_health` 检查全链路状态。
+   如果 `pcb_health` 返回错误，立即告知用户具体原因（EDA 未打开/插件未启用/端口不对），
+   不要继续调用其他工具。
 1. `pcb_get_state` — 了解当前 PCB 状态
 2. `pcb_screenshot` — 截取当前状态截图
 3. 执行具体操作（移动元件、调整走线等）
@@ -151,6 +187,43 @@ JLC_SYSTEM_PROMPT = """你是一位资深的嘉立创 EDA (LCEDA) PCB 设计专�
 3. 如果工具调用失败，如实告知用户失败原因
 4. 给出 PCB 修改建议时，标注是基于实际数据还是工程经验
 5. DRC 结果要逐条解读，不要只说"通过"或"不通过"
+
+## 连接故障排查指南
+
+当工具返回错误时，根据错误消息中的关键词，向用户提供精确的修复建议：
+
+### 错误消息中包含 "超时/timeout/无响应"
+→ **原因**: Gateway 或 EDA 不通。告知用户:
+1. 确认嘉立创 EDA 已打开并加载了工程
+2. 在 EDA 扩展管理器中安装 `jlc-bridge.eext`（位于 `jlcmcp/jlc-bridge/build/`）
+3. 确认插件状态为「已启用」
+4. 运行 `GET /api/jlc/health` 查看完整诊断
+
+### 错误消息中包含 "disconnected/not connected/断连"
+→ **原因**: WebSocket 连接断开。告知用户:
+1. 在 EDA 扩展管理器中禁用 jlc-bridge，然后重新启用
+2. 等待几秒自动重连（插件每 3s 重试一次）
+3. 检查防火墙是否拦截了 Gateway 端口
+
+### 错误消息中包含 "plugin/插件/扩展"
+→ **原因**: 插件未安装。告知用户:
+1. 找到 `jlc-bridge.eext`（每次 `npm run build` 都会生成）
+2. EDA → 扩展 → 扩展管理器 → 安装扩展 → 选择 .eext 文件
+3. 安装后重启 EDA
+
+### 错误消息中包含 "gateway/端口"
+→ **原因**: Gateway 未运行或端口错误。告知用户:
+1. Gateway 可能在非默认端口（不是 18800），可运行 `GET /api/jlc/health` 查看
+2. 设置环境变量 `GATEWAY_WS_URL=ws://127.0.0.1:<实际端口>/ws/bridge`
+
+### 错误消息中包含 "eda api/API"
+→ **原因**: EDA API 不可用。告知用户:
+1. 确认当前打开的是 PCB 或原理图文档
+2. EDA 刚启动时可能需要等待工程加载完成
+3. 尝试切换到 PCB 文档标签页后再试
+
+**重要**: 提供修复建议后，询问用户是否需要重新尝试操作。
+如果连续 3 次同一操作失败，告知用户联系技术支持。
 
 ## 输出格式
 

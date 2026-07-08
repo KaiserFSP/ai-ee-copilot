@@ -48,16 +48,44 @@ async def lifespan(app: FastAPI):
 
     # Initialize JLC MCP Client (嘉立创 EDA) — optional, graceful degradation if not available
     try:
-        from core.jlc_mcp_client import init_jlc_client
-        jlc_ok = await init_jlc_client()
-        if jlc_ok:
-            from core.jlc_mcp_client import get_jlc_client
-            jlc = get_jlc_client()
-            print(f"[Backend] JLC MCP Client ready: {jlc.tool_count} tools available")
+        from core.jlc_mcp_client import init_jlc_client, get_jlc_client, run_full_discovery
+
+        # Run discovery first (even without jlcmcp, shows what's available)
+        discovery = run_full_discovery()
+        print(f"[Backend] JLC Discovery: gateway={discovery.get('gateway_url', '?')} "
+              f"node={discovery.get('node_path', '?')} "
+              f"jlcmcp={discovery.get('jlcmcp_root', '?')} "
+              f"ready={discovery.get('ready', False)}")
+        if discovery.get("issues"):
+            for issue in discovery["issues"]:
+                print(f"[Backend] JLC Issue: {issue}")
+
+        if discovery.get("ready"):
+            jlc_ok = await init_jlc_client()
+            if jlc_ok:
+                jlc = get_jlc_client()
+                print(f"[Backend] JLC MCP Client ready: {jlc.tool_count} tools available")
+
+                # Full chain health check
+                try:
+                    health = await jlc.check_bridge_health()
+                    for layer, status in health.get("layers", {}).items():
+                        status_str = status if isinstance(status, str) else status.get("status", "?")
+                        print(f"[Backend]   {layer}: {status_str}")
+                    if health.get("suggestions"):
+                        for s in health["suggestions"]:
+                            print(f"[Backend]   ⚠ {s}")
+                    print(f"[Backend] JLC Chain: {health.get('status', 'unknown')}")
+                except Exception as e:
+                    print(f"[Backend] JLC health check: {e}")
+            else:
+                print("[Backend] JLC MCP Client init FAILED (jlcmcp process could not start)")
         else:
-            print("[Backend] JLC MCP Client not available (jlcmcp may not be built or gateway not running)")
+            print("[Backend] JLC MCP Client NOT initialized (discovery not ready)")
     except Exception as e:
         print(f"[Backend] JLC MCP Client init skipped: {e}")
+        import traceback
+        traceback.print_exc()
 
     # Initialize engineering rules engine
     rules = get_all_rules()
@@ -142,11 +170,20 @@ async def health_check():
 
 
 # ---- Chat Endpoint (SSE Streaming) ----
+class FileMetaInfo(BaseModel):
+    """Minimal file metadata from the frontend."""
+    id: str
+    filename: str
+    fileType: str = "other"
+    filePath: str = ""
+
+
 class ChatRequest(BaseModel):
     sessionId: str
     message: str
     projectId: Optional[str] = None
     fileIds: Optional[List[str]] = None
+    fileMetas: Optional[List[FileMetaInfo]] = None  # NEW: file metadata from frontend
     context: Optional[dict] = None
 
 
@@ -158,42 +195,324 @@ def _derive_session_title(message: str) -> str:
     return clean or "新会话"
 
 
+def _load_file_preview(file_entry) -> Optional[str]:
+    """
+    Load a text preview from an uploaded file.
+    Returns a short summary string (≤2000 chars) for the agent to understand
+    what the file contains.  Handles: Excel, PDF, text, Gerber, images.
+    """
+    try:
+        path = Path(file_entry.file_path)
+        if not path.exists():
+            return f"[文件不存在: {path}]"
+
+        ft = file_entry.file_type or detect_file_type(file_entry.filename)
+        size_kb = round((file_entry.file_size or 0) / 1024, 1)
+
+        if ft == "excel":
+            from tools.file_parsers import parse_excel
+            result = parse_excel(str(path))
+            if "error" in result:
+                return f"[Excel解析失败: {result['error']}]"
+            rows = len(result.get("data", []))
+            cols = list(result["data"][0].keys()) if result.get("data") else []
+            preview_lines = []
+            for row in result.get("data", [])[:10]:
+                preview_lines.append(", ".join(f"{k}={v}" for k, v in list(row.items())[:8]))
+            preview_text = "\n".join(preview_lines)
+            return (
+                f"[Excel文件: {file_entry.filename} ({size_kb}KB, {rows}行, "
+                f"列: {', '.join(cols[:15])})]\n"
+                f"前10行预览:\n{preview_text[:1500]}"
+            )
+
+        elif ft == "pdf":
+            from tools.file_parsers import parse_pdf_text
+            result = parse_pdf_text(str(path), max_pages=3)
+            text = result.get("full_text", "")[:2000]
+            pages = result.get("total_pages", "?")
+            return (
+                f"[PDF文件: {file_entry.filename} ({size_kb}KB, {pages}页)]\n"
+                f"内容预览(前3页):\n{text}"
+            )
+
+        elif ft == "image":
+            return (
+                f"[图片文件: {file_entry.filename} ({size_kb}KB)]\n"
+                f"文件路径: {path}\n"
+                f"提示: 可使用 prepare_image_for_vision 工具进行视觉分析。"
+            )
+
+        elif ft == "gerber":
+            from tools.file_parsers import parse_gerber
+            result = parse_gerber(str(path.parent) if path.is_file() else str(path))
+            layers = result.get("layers", [])
+            layer_info = "\n".join(
+                f"  - {l.get('filename', '?')}: {l.get('description', '未知层')}"
+                for l in layers[:15]
+            )
+            return (
+                f"[Gerber文件: {file_entry.filename} ({size_kb}KB, "
+                f"{len(layers)}层)]\n{layer_info}"
+            )
+
+        elif ft == "text":
+            content = path.read_text(errors="replace")[:2000]
+            return (
+                f"[文本文件: {file_entry.filename} ({size_kb}KB)]\n"
+                f"内容预览:\n{content}"
+            )
+
+        elif ft == "python":
+            content = path.read_text(errors="replace")[:2000]
+            return (
+                f"[Python脚本: {file_entry.filename} ({size_kb}KB)]\n"
+                f"内容预览:\n{content}"
+            )
+
+        elif ft == "jlc_eda":
+            # JLC EDA files: .eprj/.eprj2/.esch/.epcb/.elib are ZIP archives
+            # containing JSON; .lceda/.lcpro/.json are plain JSON
+            ext = path.suffix.lower()
+            if ext in ('.eprj', '.eprj2', '.esch', '.esch2', '.epcb', '.epcb2', '.elib', '.elib2'):
+                # Try to peek inside the ZIP for a quick preview
+                try:
+                    import zipfile
+                    with zipfile.ZipFile(path, 'r') as zf:
+                        names = zf.namelist()
+                        preview = "\n".join(f"  - {n}" for n in names[:20])
+                        return (
+                            f"[嘉立创EDA工程文件: {file_entry.filename} ({size_kb}KB)]\n"
+                            f"内部文件 ({len(names)}个):\n{preview}\n"
+                            f"提示: 此文件需要在嘉立创 EDA 中打开。可使用 jlc agent 的 "
+                            f"pcb_get_state / sch_get_state 工具查看已打开的工程。"
+                        )
+                except Exception:
+                    pass
+                return (
+                    f"[嘉立创EDA工程文件: {file_entry.filename} ({size_kb}KB)]\n"
+                    f"此二进制格式需要在嘉立创 EDA 编辑器中打开。\n"
+                    f"提示: 用 jlc agent 连接嘉立创 EDA 后可操作此工程。"
+                )
+            else:
+                # Plain JSON: .lceda, .lcpro, .json — try to preview
+                try:
+                    data = json.loads(path.read_text("utf-8"))
+                    # Extract top-level keys for a summary
+                    if isinstance(data, dict):
+                        keys = list(data.keys())[:20]
+                        has_documents = "documents" in data or "schematics" in data or "boards" in data
+                        doc_count = 0
+                        for k in ("documents", "schematics", "boards", "pages"):
+                            if k in data and isinstance(data[k], list):
+                                doc_count += len(data[k])
+                        return (
+                            f"[嘉立创EDA工程文件: {file_entry.filename} ({size_kb}KB)]\n"
+                            f"JSON 顶层键: {', '.join(keys)}\n"
+                            + (f"包含 {doc_count} 个文档/页面\n" if doc_count else "") +
+                            f"提示: 可使用 jlc agent 在嘉立创 EDA 中操作此工程。"
+                        )
+                except Exception:
+                    pass
+                content = path.read_text(errors="replace")[:1500]
+                return (
+                    f"[嘉立创EDA工程文件: {file_entry.filename} ({size_kb}KB)]\n"
+                    f"内容预览:\n{content}"
+                )
+
+        elif ft == "altium":
+            # Altium files are proprietary binary formats — can't preview content
+            ext = path.suffix.lower()
+            type_hint = {
+                ".schdoc": "原理图文档",
+                ".pcbdoc": "PCB 文档",
+                ".prjpcb": "PCB 工程",
+                ".schlib": "原理图库",
+                ".pcblib": "PCB 封装库",
+                ".intlib": "集成库",
+                ".dblib": "数据库库",
+                ".prjscr": "脚本工程",
+                ".dsnwrk": "设计工作区",
+                ".outjob": "输出任务配置",
+            }.get(ext, "Altium 文档")
+            return (
+                f"[Altium Designer 文件: {file_entry.filename} ({size_kb}KB)]\n"
+                f"类型: {type_hint}\n"
+                f"此二进制格式需要在 Altium Designer 中打开。\n"
+                f"提示: 可使用 altium agent 在 Altium Designer 中操作此文件。"
+            )
+
+        elif ft == "cad_mechanical":
+            ext = path.suffix.lower()
+            type_hint = {
+                ".step": "3D STEP 模型",
+                ".stp": "3D STEP 模型",
+                ".dxf": "AutoCAD DXF 图纸",
+                ".dwg": "AutoCAD DWG 图纸",
+                ".idf": "IDF 3D 板框",
+                ".emn": "IDF 中性文件 (板框)",
+                ".emp": "IDF 中性文件 (元件)",
+            }.get(ext, "CAD/机械文件")
+            return (
+                f"[CAD/机械文件: {file_entry.filename} ({size_kb}KB)]\n"
+                f"类型: {type_hint}\n"
+                f"文件路径: {path}\n"
+                f"提示: 可使用 PCB 审查工具分析板框和 3D 结构。"
+            )
+
+        else:
+            return (
+                f"[文件: {file_entry.filename} ({size_kb}KB, "
+                f"类型: {ft})]\n文件路径: {path}"
+            )
+
+    except Exception as e:
+        return f"[文件读取失败: {file_entry.filename} - {str(e)[:200]}]"
+
+
 @app.post("/api/chat/send")
 async def chat_send(request: ChatRequest):
     """Send a message and get streaming agent response."""
     orchestrator: Orchestrator = app.state.orchestrator
     session_id = request.sessionId
 
-    # Save user message to DB
-    user_content = json.dumps(
-        [{"type": "text", "text": request.message}], ensure_ascii=False
-    )
+    # ── Load file information from DB ──
+    file_previews: List[str] = []
+    file_metas_for_db: List[dict] = []
+    file_paths: List[str] = []
+
     db = get_db()
+    try:
+        # Determine which file IDs to use (prefer fileMetas from frontend,
+        # fall back to fileIds → DB lookup)
+        all_ids = set(request.fileIds or [])
+
+        if request.fileMetas:
+            for fm in request.fileMetas:
+                if fm.id:
+                    all_ids.add(fm.id)
+                file_metas_for_db.append({
+                    "id": fm.id, "filename": fm.filename, "fileType": fm.fileType,
+                })
+                file_paths.append(fm.filePath)
+
+        # Query DB for files by ID
+        for fid in all_ids:
+            if not fid:
+                continue
+            try:
+                doc = db.query(Document).filter(Document.id == fid).first()
+                if doc:
+                    preview = _load_file_preview(doc)
+                    if preview:
+                        file_previews.append(preview)
+                    if not any(m.get("id") == fid for m in file_metas_for_db):
+                        file_metas_for_db.append({
+                            "id": doc.id, "filename": doc.filename,
+                            "fileType": doc.file_type,
+                        })
+                    file_paths.append(doc.file_path)
+            except Exception as e:
+                print(f"[Chat] Failed to load file {fid}: {e}")
+    except Exception as e:
+        print(f"[Chat] File loading error: {e}")
+    finally:
+        db.close()
+
+    # ── Build enriched user message ──
+    enriched_message = request.message
+    if file_previews:
+        # Append file content previews so the orchestrator and agents see them
+        joined = "\n\n---\n\n".join(file_previews)
+        enriched_message = (
+            f"{request.message}\n\n"
+            f"## 📎 用户上传的文件 ({len(file_previews)}个)\n\n"
+            f"{joined}\n\n"
+            f"---\n"
+            f"⚠️ 以上文件信息已自动提取。请基于文件内容回答用户问题，不要说'我无法查看文件'。"
+        )
+
+    # ── Build enriched context ──
+    enriched_context = dict(request.context) if request.context else {}
+    enriched_context["filePaths"] = file_paths
+    enriched_context["fileCount"] = len(file_metas_for_db)
+
+    # ── Save user message to DB (with file references) ──
+    user_content_blocks = [{"type": "text", "text": request.message}]
+    for fm in file_metas_for_db:
+        user_content_blocks.append({
+            "type": "file-attachment",
+            "fileId": fm.get("id"),
+            "filename": fm.get("filename"),
+            "fileType": fm.get("fileType"),
+        })
+
+    db2 = get_db()
     try:
         user_msg = Message(
             session_id=session_id,
             role="user",
-            content=user_content,
+            content=json.dumps(user_content_blocks, ensure_ascii=False),
         )
-        db.add(user_msg)
-        session = db.query(Session).filter(Session.id == session_id).first()
+        db2.add(user_msg)
+        session = db2.query(Session).filter(Session.id == session_id).first()
         if session:
             session.updated_at = datetime.utcnow()
-        db.commit()
+        db2.commit()
     except Exception as e:
-        db.rollback()
+        db2.rollback()
         print(f"[Chat] Failed to save user message: {e}")
     finally:
-        db.close()
+        db2.close()
 
     async def event_stream():
         full_response = ""
         agent_type = None
+
+        # ── Load conversation history from DB ──
+        history: List[Dict[str, Any]] = []
+        try:
+            db_hist = get_db()
+            try:
+                recent = (
+                    db_hist.query(Message)
+                    .filter(Message.session_id == session_id)
+                    .order_by(Message.created_at.asc())
+                    .all()
+                )
+                # Convert DB messages to LLM history format (last 10 exchanges)
+                for m in recent[-20:]:  # max 20 messages
+                    try:
+                        blocks = json.loads(m.content) if isinstance(m.content, str) else m.content
+                        text_parts = []
+                        for b in blocks:
+                            if b.get("type") == "text":
+                                text_parts.append(b.get("text", ""))
+                            elif b.get("type") == "file-attachment":
+                                fname = b.get("filename", "未知文件")
+                                text_parts.append(f"[上传文件: {fname}]")
+                        text = "\n".join(text_parts)
+                        if text.strip():
+                            history.append({
+                                "role": m.role,
+                                "content": text,
+                            })
+                    except Exception:
+                        history.append({
+                            "role": m.role,
+                            "content": str(m.content),
+                        })
+            finally:
+                db_hist.close()
+        except Exception as e:
+            print(f"[Chat] Failed to load history: {e}")
+
         try:
             # Execute orchestrator with streaming — yields events as they happen
             async for sse_event in orchestrator.execute_stream(
-                user_message=request.message,
-                context=request.context,
+                user_message=enriched_message,
+                history=history if history else None,
+                context=enriched_context,
             ):
                 # Track the full response content
                 if sse_event.get("event") == "message":
@@ -217,7 +536,7 @@ async def chat_send(request: ChatRequest):
         finally:
             # Save assistant message to DB after streaming completes
             if full_response.strip():
-                db2 = get_db()
+                db3 = get_db()
                 try:
                     assistant_content = json.dumps(
                         [{"type": "text", "text": full_response}], ensure_ascii=False
@@ -228,19 +547,19 @@ async def chat_send(request: ChatRequest):
                         content=assistant_content,
                         agent_type=agent_type,
                     )
-                    db2.add(assistant_msg)
-                    session = db2.query(Session).filter(Session.id == session_id).first()
+                    db3.add(assistant_msg)
+                    session = db3.query(Session).filter(Session.id == session_id).first()
                     if session:
                         session.updated_at = datetime.utcnow()
                         # Auto-title: only update if session still has default title
                         if session.title == "新会话":
                             session.title = _derive_session_title(request.message)
-                    db2.commit()
+                    db3.commit()
                 except Exception as e:
-                    db2.rollback()
+                    db3.rollback()
                     print(f"[Chat] Failed to save assistant message: {e}")
                 finally:
-                    db2.close()
+                    db3.close()
 
     return StreamingResponse(
         event_stream(),
@@ -676,6 +995,44 @@ async def mcp_stats():
     """Get MCP server statistics."""
     mcp = app.state.mcp_server
     return mcp.get_stats()
+
+
+@app.get("/api/jlc/health")
+async def jlc_health_check():
+    """Full JLC chain diagnostics: discovery → jlcmcp → gateway → bridge → EDA."""
+    try:
+        from core.jlc_mcp_client import get_jlc_client, get_discovery_result, run_full_discovery
+
+        discovery = get_discovery_result()
+        result = {
+            "discovery": {
+                "gateway_url": discovery.get("gateway_url"),
+                "node_path": discovery.get("node_path"),
+                "jlcmcp_root": discovery.get("jlcmcp_root"),
+                "eda_installation": discovery.get("eda_installation"),
+                "issues": discovery.get("issues", []),
+                "ready": discovery.get("ready", False),
+            },
+            "bridge_health": None,
+            "overall_status": "unknown",
+        }
+
+        if discovery.get("ready"):
+            try:
+                jlc = get_jlc_client()
+                await jlc.ensure_alive()
+                health = await jlc.check_bridge_health()
+                result["bridge_health"] = health
+                result["overall_status"] = health.get("status", "unknown")
+            except Exception as e:
+                result["bridge_health"] = {"error": str(e)}
+                result["overall_status"] = "error"
+        else:
+            result["overall_status"] = "not_ready"
+
+        return result
+    except Exception as e:
+        return {"overall_status": "unknown", "error": str(e)}
 
 
 # ---- Circuit Breaker & Resilience Endpoints ----

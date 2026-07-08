@@ -195,7 +195,7 @@ export function InputArea() {
           ref={fileInputRef}
           type="file"
           multiple
-          accept=".xlsx,.xls,.csv,.pdf,.png,.jpg,.jpeg,.gif,.bmp,.webp,.gbr,.gbl,.gtl,.gts,.gbs,.gto,.gbo,.gko,.gpt,.gpb,.drl,.txt,.md,.py,.zip,.rar,.7z,.tar,.gz,.json,.lceda,.lcpro,.epro,.sch,.schdoc,.pcb,.pcbdoc"
+          accept=".xlsx,.xls,.csv,.pdf,.png,.jpg,.jpeg,.gif,.bmp,.webp,.svg,.gbr,.gbl,.gtl,.gts,.gbs,.gto,.gbo,.gko,.gpt,.gpb,.drl,.gm1,.gm2,.gm3,.g1,.g2,.g3,.txt,.md,.markdown,.py,.zip,.rar,.7z,.tar,.gz,.eprj,.eprj2,.esch,.esch2,.epcb,.epcb2,.elib,.elib2,.lceda,.lcpro,.json,.SchDoc,.schdoc,.PcbDoc,.pcbdoc,.PrjPcb,.prjpcb,.SchLib,.schlib,.PcbLib,.pcblib,.IntLib,.intlib,.DbLib,.dblib,.PrjScr,.prjscr,.DsnWrk,.dsnwrk,.OutJob,.outjob,.step,.stp,.dxf,.dwg,.idf,.emn,.emp"
           className="hidden"
           onChange={(e) => handleFileSelect(e.target.files)}
         />
@@ -247,14 +247,27 @@ function detectFileType(
 
   if (['xlsx', 'xls', 'csv'].includes(ext)) return 'excel'
   if (ext === 'pdf') return 'pdf'
-  if (['png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp'].includes(ext)) return 'image'
-  if (['gbr', 'gbl', 'gtl', 'gts', 'gbs', 'gto', 'gbo', 'gko', 'gpt', 'gpb', 'drl'].includes(ext))
+  if (['png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp', 'svg'].includes(ext)) return 'image'
+  if (['gbr', 'gbl', 'gtl', 'gts', 'gbs', 'gto', 'gbo', 'gko', 'gpt', 'gpb',
+       'drl', 'gm1', 'gm2', 'gm3', 'g1', 'g2', 'g3'].includes(ext))
     return 'gerber'
   if (['txt', 'md', 'markdown'].includes(ext)) return 'text'
   if (ext === 'py') return 'python'
   if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext)) return 'archive'
-  if (['json', 'lceda', 'lcpro', 'epro', 'sch', 'schdoc', 'pcb', 'pcbdoc'].includes(ext))
-    return 'eda_project'
+
+  // JLC EDA (嘉立创 EDA / EasyEDA) native formats
+  if (['eprj', 'eprj2', 'esch', 'esch2', 'epcb', 'epcb2',
+       'elib', 'elib2', 'lceda', 'lcpro', 'json'].includes(ext))
+    return 'jlc_eda'
+
+  // Altium Designer native formats
+  if (['schdoc', 'pcbdoc', 'prjpcb', 'schlib', 'pcblib', 'intlib',
+       'dblib', 'prjscr', 'dsnwrk', 'outjob'].includes(ext))
+    return 'altium'
+
+  // CAD / Mechanical interchange formats
+  if (['step', 'stp', 'dxf', 'dwg', 'idf', 'emn', 'emp'].includes(ext))
+    return 'cad_mechanical'
 
   return 'other'
 }
